@@ -1,7 +1,8 @@
 {
   "app": "gridcraft",
   "selected": [
-    "macos:universal:dmg"
+    "windows:x64:portable",
+    "windows:x64:msi"
   ],
   "note": "Only these formats will be uploaded as GitHub Actions artifacts"
 }
