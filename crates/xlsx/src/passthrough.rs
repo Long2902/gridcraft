@@ -535,8 +535,12 @@ impl KeptReader {
                 Err(why) => cx.warn(format!("sheet \"{name}\": {slot} were dropped: {why}")),
             }
         }
-        if p.elements.iter().any(|e| e.slot == "oleObjects" || e.slot == "controls") {
-            cx.warn(format!("sheet \"{name}\": embedded objects and form controls are not shown; they are kept for saving"));
+        let has_ole = p.elements.iter().any(|e| e.slot == "oleObjects");
+        let has_controls = p.elements.iter().any(|e| e.slot == "controls");
+        if has_ole || has_controls {
+            if has_ole || !cx.sheet_controls_all_supported {
+                cx.warn(format!("sheet \"{name}\": embedded objects and form controls are not shown; they are kept for saving"));
+            }
         } else {
             p.vml = None;
         }

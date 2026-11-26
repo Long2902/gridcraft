@@ -140,6 +140,7 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
         .map(|o| &o.anchor)
         .chain(sh.images.iter().map(|o| &o.anchor))
         .chain(sh.shapes.iter().map(|o| &o.anchor))
+        .chain(sh.controls.iter().map(|o| &o.anchor))
         .map(|a| anchor_corner(sh, a))
         .collect();
     // Line info.
@@ -187,13 +188,15 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     sh.comments = std::mem::take(&mut sh.comments).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
     sh.hyperlinks = std::mem::take(&mut sh.hyperlinks).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
     // Floating objects follow their anchor lines per their [`AnchorMode`]. Corners were snapshotted
-    // as charts ++ images ++ shapes, matching the three slices below. New anchors are computed
+    // as charts ++ images ++ shapes ++ controls, matching the four slices below. New anchors are computed
     // against the post-shift grid first (the re-fit needs its sizes), then written back.
     let anchored = |ui: usize, a: Anchor| -> Anchor { obj_corners.get(ui).map_or(a, |&corner| shift_anchor(sh, a, corner, axis, at, &map_line)) };
     let new_charts: Vec<Anchor> = sh.charts.iter().enumerate().map(|(i, o)| anchored(i, o.anchor)).collect();
     let new_images: Vec<Anchor> = sh.images.iter().enumerate().map(|(i, o)| anchored(new_charts.len() + i, o.anchor)).collect();
     let base = new_charts.len() + new_images.len();
     let new_shapes: Vec<Anchor> = sh.shapes.iter().enumerate().map(|(i, o)| anchored(base + i, o.anchor)).collect();
+    let ctrl_base = base + new_shapes.len();
+    let new_controls: Vec<Anchor> = sh.controls.iter().enumerate().map(|(i, o)| anchored(ctrl_base + i, o.anchor)).collect();
     for (o, a) in sh.charts.iter_mut().zip(new_charts) {
         o.anchor = a;
     }
@@ -201,6 +204,9 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
         o.anchor = a;
     }
     for (o, a) in sh.shapes.iter_mut().zip(new_shapes) {
+        o.anchor = a;
+    }
+    for (o, a) in sh.controls.iter_mut().zip(new_controls) {
         o.anchor = a;
     }
     for sp in sh.sparklines.iter_mut() {
@@ -234,6 +240,19 @@ fn rewrite(wb: &mut gridcraft_model::Workbook, target: &str, e: &Edit) {
         }
         for sp in sh.sparklines.iter_mut() {
             sp.source = fix(&sp.source);
+        }
+        for ctrl in sh.controls.iter_mut() {
+            if let Some(raw) = ctrl.linked_cell.as_deref() {
+                let body = raw.trim().trim_start_matches('=');
+                if let Ok(expr) = gridcraft_formula::parse(body) {
+                    let adj = gridcraft_formula::adjust::adjust(expr, &host, target, e);
+                    if matches!(adj, gridcraft_formula::Expr::Error(_)) {
+                        ctrl.linked_cell = None;
+                    } else {
+                        ctrl.linked_cell = Some(gridcraft_formula::print(&adj));
+                    }
+                }
+            }
         }
     }
 }
@@ -279,7 +298,17 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
                 if let Some(info) = prev {
                     for i in at..at + count {
                         let map = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
-                        map.insert(i, gridcraft_model::LineInfo { hidden: false, outline: 0, collapsed: false, ..info });
+                        map.insert(
+                            i,
+                            gridcraft_model::LineInfo {
+                                hidden: false,
+                                filtered: false,
+                                manual_hidden: false,
+                                outline: 0,
+                                collapsed: false,
+                                ..info
+                            },
+                        );
                     }
                 }
             }
@@ -416,6 +445,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 .map(|o| &mut o.anchor)
                 .chain(sh.images.iter_mut().map(|o| &mut o.anchor))
                 .chain(sh.shapes.iter_mut().map(|o| &mut o.anchor))
+                .chain(sh.controls.iter_mut().map(|o| &mut o.anchor))
             {
                 if object.mode != AnchorMode::Absolute && (moved_from..moved_from + count).contains(&object.cell.col) {
                     object.cell.col = destination + (object.cell.col - moved_from);
@@ -737,6 +767,16 @@ fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                 }
             }
+            for ctrl in sh.controls.iter_mut() {
+                if let Some(raw) = ctrl.linked_cell.as_deref()
+                    && let Ok(e) = gridcraft_formula::parse(raw.trim().trim_start_matches('='))
+                {
+                    let ne = gridcraft_formula::adjust::delete_sheet(e, &name, &order);
+                    if matches!(ne, gridcraft_formula::Expr::Error(_)) {
+                        ctrl.linked_cell = None;
+                    }
+                }
+            }
         }
         cx.wb.names.retain(|n| n.scope != Some(i));
         for n in cx.wb.names.iter_mut() {
@@ -806,6 +846,13 @@ fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
                 }
             }
+            for ctrl in sh.controls.iter_mut() {
+                if let Some(raw) = ctrl.linked_cell.as_deref()
+                    && let Ok(e) = gridcraft_formula::parse(raw.trim().trim_start_matches('='))
+                {
+                    ctrl.linked_cell = Some(gridcraft_formula::print(&gridcraft_formula::adjust::rename_sheet(e, &old, &name)));
+                }
+            }
         }
         for n in cx.wb.names.iter_mut() {
             if let Ok(e) = gridcraft_formula::parse(&n.formula) {
@@ -837,6 +884,8 @@ fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 .find(|nm| cx.wb.sheet_index(nm).is_none())
                 .unwrap_or(base.clone());
             sh.name = name;
+            sh.code_name = None; // VBA module codeName stays with the original worksheet
+            sh.controls.clear(); // ActiveX / Form controls stay with the original worksheet
             sh.tables.clear(); // table names must be unique
             sh.preserved = None; // kept file content (form controls, OLE objects…) stays with the original
             let at = to.min(n);

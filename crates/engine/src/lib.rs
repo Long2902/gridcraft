@@ -21,6 +21,7 @@ pub mod pivot_calc;
 pub mod sample;
 pub mod selection;
 pub mod tables;
+pub mod vba_exec;
 
 use std::sync::Arc;
 
@@ -350,9 +351,14 @@ impl Session {
             && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid)
             && !Arc::ptr_eq(&d.wb, &wb)
         {
-            d.undo.push(HistoryEntry { label: spec.label.trim_end_matches('…').to_string(), wb, selection: sel });
-            if d.undo.len() > UNDO_LIMIT {
-                d.undo.remove(0);
+            let coalesce = id == "control.setText" && params.get("coalesce").and_then(Json::as_bool).unwrap_or(false);
+            let label = spec.label.trim_end_matches('…').to_string();
+            let merged = coalesce && d.undo.last().is_some_and(|last| last.label == label);
+            if !merged {
+                d.undo.push(HistoryEntry { label, wb, selection: sel });
+                if d.undo.len() > UNDO_LIMIT {
+                    d.undo.remove(0);
+                }
             }
             d.redo.clear();
             d.revision += 1;

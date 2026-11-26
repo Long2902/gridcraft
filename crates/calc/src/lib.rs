@@ -7,7 +7,7 @@ pub mod eval;
 pub mod recalc;
 mod trimrange;
 
-pub use eval::{Area, SPECIAL_FUNCTIONS, is_known_function};
+pub use eval::{Area, SPECIAL_FUNCTIONS, depends_on_visibility, is_known_function, precedents, precedents_at};
 pub use recalc::{Calc, Key, evaluate, now_serial};
 
 #[cfg(test)]

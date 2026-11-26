@@ -44,7 +44,7 @@ use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{CalcMode, Workbook};
 
-use crate::eval::{Area, Evaluator, Host, precedents};
+use crate::eval::{Area, Evaluator, Host, depends_on_visibility_on, precedents_at};
 
 pub type Key = (usize, CellRef);
 
@@ -52,6 +52,7 @@ pub type Key = (usize, CellRef);
 struct Node {
     areas: Vec<Area>,
     dynamic: bool,
+    visibility: bool,
 }
 
 /// Ranges wider than this many columns go to the per-sheet wide index instead of per-column ones.
@@ -196,6 +197,8 @@ pub struct Graph {
     /// sheet → row intervals of wider ranges, with their columns: (first, last, dependent)
     wide_deps: HashMap<usize, Intervals<(u32, u32, Key)>>,
     dynamic: HashSet<Key>,
+    /// Formulas that depend on row visibility (`SUBTOTAL`, `AGGREGATE`, directly or via names).
+    pub visibility_deps: HashSet<Key>,
     /// Range indexes changed since the last [`Graph::settle`].
     unsettled_cols: HashSet<(usize, u32)>,
     unsettled_wide: HashSet<usize>,
@@ -250,6 +253,9 @@ impl Graph {
         if node.dynamic {
             self.dynamic.insert(k);
         }
+        if node.visibility {
+            self.visibility_deps.insert(k);
+        }
         self.nodes.insert(k, node);
     }
 
@@ -277,6 +283,7 @@ impl Graph {
             }
         }
         self.dynamic.remove(&k);
+        self.visibility_deps.remove(&k);
     }
 
     /// Tidies the range indexes changed by `insert`/`remove` (queries stay correct without it,
@@ -801,12 +808,25 @@ impl Calc {
                 if let Some(f) = &cell.formula
                     && let Some(e) = f.expr()
                 {
-                    let (areas, dynamic) = precedents(wb, si, &e);
-                    self.graph.insert((si, c), Node { areas, dynamic });
+                    let (areas, dynamic) = precedents_at(wb, si, Some(c), &e);
+                    let visibility = depends_on_visibility_on(wb, si, &e);
+                    self.graph.insert((si, c), Node { areas, dynamic, visibility });
                 }
             }
         }
         self.graph.settle();
+    }
+
+    /// Recalculates formulas that depend on row visibility (`SUBTOTAL`, `AGGREGATE`) and their
+    /// dependents. O(1) no-op when no formula in the workbook depends on row visibility.
+    pub fn visibility_changed(&mut self, wb: &mut Workbook) {
+        if self.graph.visibility_deps.is_empty() || wb.calc.mode == CalcMode::Manual {
+            self.last_recalc_cells = 0;
+            return;
+        }
+        let seeds: Vec<Key> = self.graph.visibility_deps.iter().copied().collect();
+        let dirty = self.dirty_closure(wb, &seeds);
+        self.run(wb, dirty, false);
     }
 
     /// Recalculates every formula (F9 / Ctrl+Alt+F9, and after loading).
@@ -833,8 +853,9 @@ impl Calc {
             let formula = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.clone());
             match formula.and_then(|f| f.expr()) {
                 Some(e) => {
-                    let (areas, dynamic) = precedents(wb, k.0, &e);
-                    self.graph.insert(k, Node { areas, dynamic });
+                    let (areas, dynamic) = precedents_at(wb, k.0, Some(k.1), &e);
+                    let visibility = depends_on_visibility_on(wb, k.0, &e);
+                    self.graph.insert(k, Node { areas, dynamic, visibility });
                 }
                 None => {
                     self.graph.remove(k);

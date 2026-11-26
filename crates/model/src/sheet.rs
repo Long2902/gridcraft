@@ -52,6 +52,9 @@ impl SheetViewMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sheet {
     pub name: String,
+    /// VBA `codeName` (`<sheetPr codeName="…"/>`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_name: Option<String>,
     pub cells: CellStore,
     /// Static pictures are sparse rich content. Ordinary cells carry no picture pointer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "picture_map")]
@@ -93,6 +96,9 @@ pub struct Sheet {
     /// On-sheet slicer widgets (filter a table column by clicking value tiles).
     #[serde(default)]
     pub slicers: Vec<Slicer>,
+    /// Interactive form and ActiveX controls anchored on this sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<SheetControl>,
     /// PivotTables whose output lives on this sheet.
     #[serde(default)]
     pub pivots: Vec<PivotTable>,
@@ -127,6 +133,7 @@ impl Sheet {
     pub fn new(name: impl Into<String>) -> Sheet {
         Sheet {
             name: name.into(),
+            code_name: None,
             cells: CellStore::new(),
             cell_pictures: BTreeMap::new(),
             spill: BTreeMap::new(),
@@ -156,6 +163,7 @@ impl Sheet {
             shapes: vec![],
             sparklines: vec![],
             slicers: vec![],
+            controls: vec![],
             pivots: vec![],
             protection: None,
             edit_ranges: vec![],
@@ -258,11 +266,21 @@ impl Sheet {
     pub fn is_row_hidden(&self, row: u32) -> bool {
         self.rows.get(&row).is_some_and(|r| r.hidden)
     }
-    /// Whether `row` is hidden by an applied filter: a hidden row below the header of the
-    /// sheet AutoFilter while it has criteria, or a hidden data row of a filtered table.
-    /// Other hidden rows were hidden by hand.
+    /// Whether `row` is hidden by an applied filter: a hidden row explicitly marked `filtered`, or
+    /// (for legacy un-classified `LineInfo`s without `manual_hidden`) a hidden row below the header
+    /// of the sheet AutoFilter while it has criteria, or a hidden data row of a filtered table.
+    /// Other hidden rows were hidden by hand or outline.
     pub fn is_row_filtered(&self, row: u32) -> bool {
-        if !self.is_row_hidden(row) {
+        let Some(info) = self.rows.get(&row) else {
+            return false;
+        };
+        if !info.hidden {
+            return false;
+        }
+        if info.filtered {
+            return true;
+        }
+        if info.manual_hidden {
             return false;
         }
         let in_sheet_filter =

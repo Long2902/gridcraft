@@ -65,6 +65,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
     for e in &root.children {
         match e.name.as_str() {
             "sheetPr" => {
+                sheet.code_name = e.attr("codeName").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 if let Some(t) = e.child("tabColor") {
                     sheet.tab_color = Some(read_color(t, &cx.palette));
                 }
@@ -199,6 +200,26 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
             _ => {}
         }
     }
+    // Classify initially hidden rows: rows inside an active AutoFilter or a Table with a
+    // non-empty filter are `filtered = true`; other non-outline hidden rows are `manual_hidden = true`.
+    let af_active = sheet.autofilter.as_ref().filter(|af| !af.criteria.is_empty()).map(|af| af.range);
+    let table_data_ranges: Vec<RangeRef> = sheet.tables.iter().filter(|t| !t.filter.is_empty()).filter_map(Table::data_range).collect();
+    for (&r, info) in &mut sheet.rows {
+        if !info.hidden || info.outline > 0 || info.collapsed {
+            continue;
+        }
+        let in_af = af_active.is_some_and(|af| r > af.start.row && r <= af.end.row);
+        let in_table = table_data_ranges.iter().any(|dr| r >= dr.start.row && r <= dr.end.row);
+        if in_af || in_table {
+            info.filtered = true;
+        } else {
+            info.manual_hidden = true;
+        }
+    }
+
+    // Read interactive worksheet controls (ActiveX / Form TextBox controls).
+    cx.sheet_controls_all_supported = crate::controls::read_sheet_controls(cx, &root, &rels, &mut sheet);
+
     // Comments are related to the sheet without an element in it.
     for rel in rels.iter().filter(|r| r.kind == "comments") {
         if let Some(x) = cx.optional_xml(&rel.target)? {

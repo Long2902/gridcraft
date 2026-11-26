@@ -357,50 +357,58 @@ fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
     let on = bool_param(p, "on");
     edit(s, |cx| {
-        let sh = cx.sheet_mut(si)?;
-        let Some(t) = sh.tables.get_mut(ti) else { return Ok(Json::Null) };
-        match which {
-            "totals" => {
-                let v = on.unwrap_or(!t.totals_row);
-                if v != t.totals_row {
-                    if v && t.range.end.row.saturating_add(1) >= MAX_ROWS {
-                        return Err(EngineError::Other("There's no room below the table for the total row.".into()));
+        let mut cleared_filter = false;
+        {
+            let sh = cx.sheet_mut(si)?;
+            let Some(t) = sh.tables.get_mut(ti) else { return Ok(Json::Null) };
+            match which {
+                "totals" => {
+                    let v = on.unwrap_or(!t.totals_row);
+                    if v != t.totals_row {
+                        if v && t.range.end.row.saturating_add(1) >= MAX_ROWS {
+                            return Err(EngineError::Other("There's no room below the table for the total row.".into()));
+                        }
+                        t.totals_row = v;
+                        if v {
+                            t.range.end.row += 1;
+                            if let Some(first) = t.columns.first_mut() {
+                                first.totals_label = Some("Total".into());
+                            }
+                            if t.columns.len() > 1
+                                && let Some(last) = t.columns.last_mut()
+                                && last.totals == TotalsFn::None
+                            {
+                                last.totals = TotalsFn::Sum;
+                            }
+                        } else {
+                            let row = t.range.end.row;
+                            t.range.end.row = t.range.end.row.saturating_sub(1);
+                            let (c0, c1) = (t.range.start.col, t.range.end.col);
+                            for c in c0..=c1 {
+                                sh.remove_cell(CellRef::new(row, c));
+                            }
+                        }
+                        write_totals(sh, ti);
+                        cx.structural = true;
                     }
-                    t.totals_row = v;
-                    if v {
-                        t.range.end.row += 1;
-                        if let Some(first) = t.columns.first_mut() {
-                            first.totals_label = Some("Total".into());
-                        }
-                        if t.columns.len() > 1
-                            && let Some(last) = t.columns.last_mut()
-                            && last.totals == TotalsFn::None
-                        {
-                            last.totals = TotalsFn::Sum;
-                        }
-                    } else {
-                        let row = t.range.end.row;
-                        t.range.end.row = t.range.end.row.saturating_sub(1);
-                        let (c0, c1) = (t.range.start.col, t.range.end.col);
-                        for c in c0..=c1 {
-                            sh.remove_cell(CellRef::new(row, c));
-                        }
+                }
+                "bandedRows" => t.banded_rows = on.unwrap_or(!t.banded_rows),
+                "bandedCols" => t.banded_cols = on.unwrap_or(!t.banded_cols),
+                "firstCol" => t.first_col = on.unwrap_or(!t.first_col),
+                "lastCol" => t.last_col = on.unwrap_or(!t.last_col),
+                "header" => {
+                    t.filter_button = on.unwrap_or(!t.filter_button);
+                    if !t.filter_button && !t.filter.is_empty() {
+                        t.filter.clear();
+                        cleared_filter = true;
                     }
-                    write_totals(sh, ti);
-                    cx.structural = true;
                 }
+                _ => {}
             }
-            "bandedRows" => t.banded_rows = on.unwrap_or(!t.banded_rows),
-            "bandedCols" => t.banded_cols = on.unwrap_or(!t.banded_cols),
-            "firstCol" => t.first_col = on.unwrap_or(!t.first_col),
-            "lastCol" => t.last_col = on.unwrap_or(!t.last_col),
-            "header" => {
-                t.filter_button = on.unwrap_or(!t.filter_button);
-                if !t.filter_button {
-                    t.filter.clear();
-                }
-            }
-            _ => {}
+        }
+        if cleared_filter {
+            crate::cmd::data::apply_filter(&mut cx.wb, si);
+            cx.visibility_changed = true;
         }
         Ok(Json::Null)
     })

@@ -144,6 +144,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(forecast::specs());
         v.extend(analysis::specs());
         v.extend(print::specs());
+        v.extend(crate::vba_exec::specs());
         v
     })
 }
@@ -308,6 +309,10 @@ pub struct Ctx<'a> {
     pub wb: Workbook,
     pub changed: Vec<Key>,
     pub structural: bool,
+    /// Row visibility changed (filter, hide/unhide rows): only `SUBTOTAL` / `AGGREGATE` formulas need recalculating.
+    pub visibility_changed: bool,
+    /// Explicit control edits `(sheet, control_name, control_index)` made during this commit.
+    pub vba_control_changes: Vec<(usize, String, Option<usize>)>,
     pub sel: &'a mut Selection,
     /// Rows whose automatic height should be recomputed (sheet, row).
     pub fit_rows: Vec<(usize, u32)>,
@@ -331,9 +336,18 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     #[allow(clippy::disallowed_methods)]
     let t0 = if cfg!(target_arch = "wasm32") { None } else { std::env::var_os("GRIDCRAFT_PROFILE").map(|_| std::time::Instant::now()) };
     let mut sel = d.selection.clone();
-    let mut ctx = Ctx { wb: (*d.wb).clone(), changed: Vec::new(), structural: false, sel: &mut sel, fit_rows: Vec::new(), protection_checked: false };
+    let mut ctx = Ctx {
+        wb: (*d.wb).clone(),
+        changed: Vec::new(),
+        structural: false,
+        visibility_changed: false,
+        vba_control_changes: Vec::new(),
+        sel: &mut sel,
+        fit_rows: Vec::new(),
+        protection_checked: false,
+    };
     let r = f(&mut ctx)?;
-    let Ctx { mut wb, changed, structural, mut fit_rows, protection_checked, .. } = ctx;
+    let Ctx { mut wb, changed, structural, visibility_changed, vba_control_changes, mut fit_rows, protection_checked, .. } = ctx;
     if !protection_checked {
         check_protection(&d.wb, &wb, &d.unlocked_ranges)?;
     }
@@ -348,8 +362,16 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     if structural {
         d.calc.recalc_all(&mut wb);
-    } else if !changed.is_empty() {
-        d.calc.cells_changed(&mut wb, &changed);
+    } else {
+        if !changed.is_empty() {
+            d.calc.cells_changed(&mut wb, &changed);
+        }
+        if visibility_changed {
+            d.calc.visibility_changed(&mut wb);
+        }
+    }
+    if !changed.is_empty() || !vba_control_changes.is_empty() {
+        crate::vba_exec::after_commit_changes(&mut wb, &mut d.calc, &changed, &vba_control_changes, 0);
     }
     if let Some(t0) = t0 {
         eprintln!("commit: + recalc {:?}", t0.elapsed());

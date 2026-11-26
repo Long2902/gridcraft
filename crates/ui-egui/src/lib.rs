@@ -11,6 +11,7 @@ mod border_preview;
 mod cell_pictures;
 pub mod chartview;
 pub mod control;
+pub mod control_box;
 pub mod credits;
 pub mod dialogs;
 pub mod editor;
@@ -237,6 +238,7 @@ pub struct SheetApp {
     pub views: HashMap<(u64, usize), SheetView>,
     pub editor: Option<editor::EditState>,
     pub text_box_editor: Option<text_box::EditState>,
+    pub control_editor: Option<control_box::EditState>,
     pub dialog: Option<dialogs::Dialog>,
     /// The File tab's Backstage view, when open (UI-only; replaces the ribbon, grid and tabs).
     pub backstage: Option<backstage::Backstage>,
@@ -296,6 +298,7 @@ impl SheetApp {
             views: HashMap::new(),
             editor: None,
             text_box_editor: None,
+            control_editor: None,
             dialog: None,
             backstage: None,
             message: None,
@@ -398,6 +401,7 @@ impl SheetApp {
                     | "object.move"
             )
         {
+            self.close_control_edit();
             self.commit_text_box_edit()?;
         }
         if let Some(r) = self.run_ui_command(id, &params) {
@@ -732,6 +736,7 @@ impl SheetApp {
     }
 
     pub fn open_dialog(&mut self, name: &str, params: Json) {
+        self.close_control_edit();
         if let Err(e) = self.commit_text_box_edit() {
             self.message = Some(("Text Box".into(), clean_error(&e)));
             return;
@@ -778,6 +783,7 @@ impl SheetApp {
         if !self.chrome.file_tab {
             return;
         }
+        self.close_control_edit();
         if !self.commit_edit(0, 0, false, false) {
             return;
         }
@@ -889,6 +895,7 @@ impl SheetApp {
 
     /// Starts editing the active cell. `text` replaces the content (typing) or pre-fills it.
     pub fn begin_edit(&mut self, text: Option<String>, from_formula_bar: bool) {
+        self.close_control_edit();
         if let Err(e) = self.commit_text_box_edit() {
             self.message = Some(("Text Box".into(), clean_error(&e)));
             return;
@@ -1138,6 +1145,7 @@ impl SheetApp {
         }
         let t0 = now_ms();
         text_box::before_ui(self, &ctx);
+        control_box::before_ui(self, &ctx);
         // The language the widgets translate with this frame (see `i18n::current`).
         i18n::set_current(&ctx, self.ui.language);
         let t = theme::Tokens::get(&ctx);
@@ -1193,6 +1201,7 @@ impl SheetApp {
         if self.grid.autosave
             && self.editor.is_none()
             && self.text_box_editor.is_none()
+            && self.control_editor.is_none()
             && now - self.grid.last_autosave > 2000.0
             && self.session.active().is_some_and(|d| d.is_dirty() && d.path.as_deref().is_some_and(|p| p.ends_with(".xlsx")))
         {
@@ -1213,6 +1222,7 @@ impl SheetApp {
     fn ribbon_keys(&mut self, ctx: &egui::Context) {
         let before = self.keytips.prefix().map(str::to_string);
         let enabled = self.editor.is_none()
+            && self.control_editor.is_none()
             && self.dialog.is_none()
             && self.message.is_none()
             && self.name_box.is_none()

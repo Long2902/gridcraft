@@ -961,11 +961,19 @@ fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
             for r in a..=b.min(a.saturating_add(1_048_575)) {
                 let e = sh.rows.entry(r).or_default();
                 e.size = Some(h as f32);
-                e.hidden = h == 0.0;
+                if h == 0.0 {
+                    e.manual_hidden = true;
+                    e.hidden = true;
+                } else {
+                    e.manual_hidden = false;
+                    if !e.filtered {
+                        e.hidden = false;
+                    }
+                }
                 e.custom = true;
             }
         }
-        cx.structural = true; // setting a height shows or hides rows: SUBTOTAL(10x) depends on it
+        cx.visibility_changed = true; // setting a height shows or hides rows: SUBTOTAL(10x) depends on it
         Ok(Json::Null)
     })
 }
@@ -1074,13 +1082,19 @@ fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
                 for r in a..=b {
                     if let Some(e) = sh.rows.get_mut(&r) {
                         e.custom = false;
-                        e.hidden = false;
+                        e.manual_hidden = false;
+                        if !e.filtered {
+                            e.hidden = false;
+                        }
+                        if *e == gridcraft_model::LineInfo::default() {
+                            sh.rows.remove(&r);
+                        }
                     }
                 }
             }
             cx.fit_rows.extend((a..=b).map(|r| (si, r)));
         }
-        cx.structural = true; // autofit reveals hidden rows: SUBTOTAL(10x) depends on it
+        cx.visibility_changed = true; // autofit reveals hidden rows: SUBTOTAL(10x) depends on it
         Ok(Json::Null)
     })
 }
@@ -1104,10 +1118,26 @@ fn hide(s: &mut Session, p: &Json, rows: bool, on: bool) -> Result<Json> {
             // lines on both sides selected; we're forgiving).
             let (a, b) = if !on && a == b { (a.saturating_sub(1), b + 1) } else { (a, b) };
             for i in a..=b.min(a.saturating_add(1_048_575)) {
-                let map = if rows { &mut sh.rows } else { &mut sh.cols };
-                if on {
-                    map.entry(i).or_default().hidden = true;
-                } else if let Some(e) = map.get_mut(&i) {
+                if rows {
+                    if on {
+                        let e = sh.rows.entry(i).or_default();
+                        e.manual_hidden = true;
+                        e.hidden = true;
+                    } else if let Some(e) = sh.rows.get_mut(&i) {
+                        e.manual_hidden = false;
+                        if !e.filtered {
+                            e.hidden = false;
+                        }
+                        if e.size == Some(0.0) {
+                            e.size = None;
+                        }
+                        if *e == gridcraft_model::LineInfo::default() {
+                            sh.rows.remove(&i);
+                        }
+                    }
+                } else if on {
+                    sh.cols.entry(i).or_default().hidden = true;
+                } else if let Some(e) = sh.cols.get_mut(&i) {
                     e.hidden = false;
                     if e.size == Some(0.0) {
                         e.size = None;
@@ -1115,7 +1145,7 @@ fn hide(s: &mut Session, p: &Json, rows: bool, on: bool) -> Result<Json> {
                 }
             }
         }
-        cx.structural = true; // SUBTOTAL(10x) depends on hidden rows
+        cx.visibility_changed = true; // SUBTOTAL(10x) depends on hidden rows
         Ok(Json::Null)
     })
 }

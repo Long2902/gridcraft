@@ -238,7 +238,7 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                 };
                 ui.label(egui::RichText::new(app.ui.language.tr(mode)).font(theme::ui_font(12.5)).color(t.text_dim));
                 if let Some(d) = app.session.active() {
-                    if d.wb.vba_project.is_some() {
+                    if d.wb.vba_project.is_some() && !d.wb.vba_supported {
                         ui.add_space(12.0);
                         ui.label(egui::RichText::new("Macros preserved (not executed)").font(theme::ui_font(12.5)).color(t.danger));
                     }

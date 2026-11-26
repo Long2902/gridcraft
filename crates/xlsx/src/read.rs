@@ -30,6 +30,8 @@ pub struct Ctx<'a> {
     pub cell_pictures: Vec<Option<Arc<CellPicture>>>,
     /// x14 conditional-format ids of the current sheet's data bars, with the index of the rule in `cond_formats`.
     pub cf_ext_ids: Vec<(String, usize)>,
+    /// Set per sheet by `read_sheet`: `true` iff all controls on the current sheet are supported `TextBox`es.
+    pub sheet_controls_all_supported: bool,
 }
 
 impl Ctx<'_> {
@@ -82,6 +84,7 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         num_fmts: Default::default(),
         cell_pictures: vec![],
         cf_ext_ids: vec![],
+        sheet_controls_all_supported: false,
     };
     let root_rels = cx.pkg.rels("")?;
     let wb_part = find_rel(&root_rels, "officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "xl/workbook.xml".into());
@@ -169,10 +172,11 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     }
 
     // Workbook properties.
-    if let Some(p) = wb_xml.child("workbookPr")
-        && p.flag("date1904", false)
-    {
-        cx.date_system = DateSystem::D1904;
+    if let Some(p) = wb_xml.child("workbookPr") {
+        if p.flag("date1904", false) {
+            cx.date_system = DateSystem::D1904;
+        }
+        wb.code_name = p.attr("codeName").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     }
     wb.date_system = cx.date_system;
     if let Some(c) = wb_xml.child("calcPr") {
@@ -219,6 +223,7 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             continue;
         }
         let name = unique_name(&wb, &name, i);
+        cx.sheet_controls_all_supported = false;
         let mut sheet = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
             Ok(s) => s,
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
@@ -326,13 +331,24 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.props.company = x.child("Company").map(|e| e.text.clone()).unwrap_or_default();
     }
 
-    // A VBA project is carried through unchanged: GridCraft never runs macros, but preserving the
-    // binary keeps macro-enabled workbooks from being silently stripped on save.
+    crate::controls::sync_cross_sheet_control_texts(&mut wb);
+
+    // A VBA project is carried through unchanged so saving a macro-enabled workbook never strips
+    // its macros. When every macro in the project is a recognized worksheet/control AutoFilter
+    // binding (and no procedural UDF is called in formulas), GridCraft executes those bindings
+    // natively and suppresses the unexecuted-macros warning.
     if let Some(r) = find_rel(&wb_rels, "vbaProject").cloned() {
         match cx.pkg.read(&r.target) {
             Ok(Some(data)) => {
+                if let Some(analysis) = crate::vba::analyze_vba_project(&data, &wb)
+                    && analysis.fully_supported
+                {
+                    wb.vba_bindings = analysis.bindings;
+                    wb.vba_supported = true;
+                } else {
+                    cx.warn("macros (VBA project) were kept but not executed");
+                }
                 wb.vba_project = Some(data);
-                cx.warn("macros (VBA project) were kept but not executed");
             }
             Ok(None) => cx.warn("macros (VBA project) reference a missing part and were dropped"),
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),

@@ -644,7 +644,7 @@ pub struct AutoFilter {
 }
 
 /// A slicer: an on-sheet filter widget bound to one column of a table. Clicking its value tiles
-/// sets that column's `FilterCriterion::Values` in the sheet's [`AutoFilter`] and re-applies it,
+/// sets that column's `FilterCriterion::Values` in the table's filter and re-applies it,
 /// so a slicer is just a visual front-end over the existing filter machinery.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slicer {
@@ -661,6 +661,108 @@ pub struct Slicer {
     pub selected: Option<Vec<String>>,
     /// Number of button columns in the layout (Excel default 1).
     pub columns: u32,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+// ---------------------------------------------------------------- controls & VBA bindings
+
+/// Kind of interactive form or ActiveX control on a worksheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SheetControlKind {
+    #[default]
+    TextBox,
+}
+
+/// An interactive form or ActiveX control anchored on a worksheet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SheetControl {
+    pub id: u32,
+    pub name: String,
+    pub kind: SheetControlKind,
+    pub anchor: Anchor,
+    /// Linked worksheet cell (`B3` or `Sheet2!B3`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_cell: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+impl SheetControl {
+    /// Controls smaller than 16×12 px (such as hidden/collapsed placeholder controls) are kept in
+    /// the model and file but not rendered interactively on the grid.
+    pub fn is_degenerate(&self) -> bool {
+        self.anchor.width < 16.0 || self.anchor.height < 12.0
+    }
+}
+
+/// Worksheet or control event that triggers a recognized VBA handler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VbaEventTrigger {
+    ControlChange {
+        sheet_code_name: String,
+        control_name: String,
+    },
+    WorksheetChange {
+        sheet_code_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_range: Option<RangeRef>,
+    },
+}
+
+/// Target range or ListObject of a VBA `.AutoFilter` statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VbaAutoFilterTarget {
+    TableName(String),
+    /// Zero-based index into the target worksheet's `tables`.
+    TableIndex(usize),
+    Range(RangeRef),
+    SheetAutoFilter,
+}
+
+/// One concatenated piece of a VBA criteria string expression (`"*" & [B3] & "*"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VbaTextAtom {
+    Literal(String),
+    Cell(CellRef),
+    ControlText(String),
+    TargetText,
+}
+
+/// Operator passed to `.AutoFilter` (`xlAnd`, `xlOr`, `xlFilterValues`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VbaFilterOp {
+    #[default]
+    And,
+    Or,
+    FilterValues,
+}
+
+/// A recognized `.AutoFilter` action inside a VBA event handler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VbaAutoFilterAction {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_active_sheet: bool,
+    pub target: VbaAutoFilterTarget,
+    /// 1-based field column within the target (`None` clears the target filter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria1: Option<Vec<VbaTextAtom>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria2: Option<Vec<VbaTextAtom>>,
+    #[serde(default)]
+    pub op: VbaFilterOp,
+}
+
+/// A supported VBA event procedure bound to declarative actions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VbaEventBinding {
+    pub trigger: VbaEventTrigger,
+    pub actions: Vec<VbaAutoFilterAction>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,6 +978,12 @@ pub struct LineInfo {
     /// The size was set by the user (rows): automatic heights follow the content.
     #[serde(default)]
     pub custom: bool,
+    /// Hidden by an applied AutoFilter or Table filter (distinguished from `manual_hidden` by `SUBTOTAL`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub filtered: bool,
+    /// Hidden explicitly by hand (Format › Hide Rows / row height 0).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_hidden: bool,
 }
 
 // ---------------------------------------------------------------- pivot tables

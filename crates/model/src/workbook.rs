@@ -85,9 +85,16 @@ pub struct DocProps {
     pub description: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workbook {
     pub sheets: Vec<Arc<Sheet>>,
+    /// VBA `codeName` of the workbook (`<workbookPr codeName="…"/>`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_name: Option<String>,
     pub names: Vec<DefinedName>,
     pub styles: StyleTable,
     pub theme: Theme,
@@ -104,11 +111,17 @@ pub struct Workbook {
     pub custom_lists: Vec<Vec<String>>,
     /// Named cell styles (Cell Styles gallery): name → style.
     pub cell_styles: Vec<(String, crate::style::Style)>,
-    /// VBA project (`xl/vbaProject.bin`) carried through unchanged. GridCraft does not run
-    /// macros; the blob is preserved so that saving a macro-enabled workbook never destroys the
-    /// macros it arrived with. base64 in JSON. `None` = the workbook has no macros.
+    /// VBA project (`xl/vbaProject.bin`) carried through unchanged. Supported event bindings are
+    /// executed declaratively while the blob is preserved so saving a macro-enabled workbook never
+    /// destroys the macros it arrived with. base64 in JSON. `None` = the workbook has no macros.
     #[serde(default, with = "crate::b64::opt")]
     pub vba_project: Option<Vec<u8>>,
+    /// Supported VBA event bindings parsed from `vba_project`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vba_bindings: Vec<crate::VbaEventBinding>,
+    /// Whether every macro in `vba_project` is supported and executed natively.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vba_supported: bool,
     /// Field separator of the CSV this workbook was read from, so saving it as CSV writes the same
     /// separator back (a `;` file stays a `;` file). `None` = not read from CSV: CSV saves use `,`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +146,7 @@ impl Workbook {
     pub fn new() -> Workbook {
         Workbook {
             sheets: vec![Arc::new(Sheet::new("Sheet1"))],
+            code_name: None,
             names: vec![],
             styles: StyleTable::default(),
             theme: Theme::default(),
@@ -145,6 +159,8 @@ impl Workbook {
             custom_lists: vec![],
             cell_styles: vec![],
             vba_project: None,
+            vba_bindings: vec![],
+            vba_supported: false,
             csv_delimiter: None,
             preserved: None,
             source_dir: None,
@@ -158,6 +174,13 @@ impl Workbook {
     }
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
         self.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(name))
+    }
+    /// Finds a sheet by its VBA `codeName`, falling back to `name` when `code_name` is unset.
+    pub fn sheet_by_code_name(&self, code_name: &str) -> Option<usize> {
+        self.sheets
+            .iter()
+            .position(|s| s.code_name.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(code_name)))
+            .or_else(|| self.sheets.iter().position(|s| s.code_name.is_none() && s.name.eq_ignore_ascii_case(code_name)))
     }
     pub fn active(&self) -> Option<&Sheet> {
         self.sheet(self.active_sheet)
@@ -272,6 +295,9 @@ impl Workbook {
             }
             for c in &s.slicers {
                 m = m.max(c.id);
+            }
+            for id in s.controls.iter().map(|c| c.id) {
+                m = m.max(id);
             }
         }
         m + 1

@@ -1294,3 +1294,130 @@ fn median_large_values_recalculate_dependents() {
         assert!((t.num(cell) + 1.3).abs() < 1e-14);
     }
 }
+
+#[test]
+fn structured_precedents_at_resolves_this_row_statically_without_marking_dynamic() {
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    sh.tables.push(gridcraft_model::Table {
+        id: 1,
+        name: "BANG".into(),
+        range: gridcraft_core::RangeRef::parse("A7:D10").unwrap(),
+        header_row: true,
+        totals_row: false,
+        columns: vec![
+            gridcraft_model::TableColumn {
+                name: "MÃ".into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                xml: None,
+            },
+            gridcraft_model::TableColumn {
+                name: "TÊN".into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                xml: None,
+            },
+            gridcraft_model::TableColumn {
+                name: "GIÁ".into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                xml: None,
+            },
+            gridcraft_model::TableColumn {
+                name: "GIÁ KM".into(),
+                totals: Default::default(),
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                xml: None,
+            },
+        ],
+        style: String::new(),
+        banded_rows: true,
+        banded_cols: false,
+        first_col: false,
+        last_col: false,
+        filter_button: true,
+        filter: vec![],
+        table_type: None,
+        connection_id: None,
+    });
+    t.set("C8", "1000");
+    t.set("C9", "2000");
+    t.set("D8", "=BANG[[#This Row],[GIÁ]]*90%");
+    t.set("D9", "=BANG[[#This Row],[GIÁ]]*90%");
+
+    let expr = gridcraft_formula::parse("BANG[[#This Row],[GIÁ]]*90%").unwrap();
+    let (areas, dynamic) = crate::eval::precedents_at(&t.wb, 0, Some(c("D8")), &expr);
+    assert!(!dynamic, "resolved [#This Row] structured ref must not be marked dynamic");
+    assert_eq!(areas.len(), 1);
+    assert_eq!(areas[0].range, gridcraft_core::RangeRef::parse("C8:C8").unwrap());
+
+    // Without `at`, `[#This Row]` cannot resolve a row and falls back to `dynamic = true`.
+    let (_, dyn_no_at) = crate::eval::precedents(&t.wb, 0, &expr);
+    assert!(dyn_no_at);
+
+    // Editing an unrelated cell (B3) must NOT force recalculation of D8/D9, while editing C8 updates D8.
+    t.set("B3", "iphone");
+    assert_eq!(t.num("D8"), 900.0);
+    assert_eq!(t.num("D9"), 1800.0);
+    t.set("C8", "3000");
+    assert_eq!(t.num("D8"), 2700.0);
+    assert_eq!(t.num("D9"), 1800.0);
+}
+
+#[test]
+fn visibility_changed_recalculates_subtotal_direct_and_via_defined_name_and_skips_when_empty() {
+    // 1. Workbook with no SUBTOTAL/AGGREGATE: visibility_changed is a clean no-op.
+    let mut t0 = T::new();
+    t0.set("A1", "10");
+    t0.set("B1", "=A1*2");
+    assert_eq!(t0.num("B1"), 20.0);
+    t0.wb
+        .sheet_mut(0)
+        .unwrap()
+        .rows
+        .insert(0, gridcraft_model::LineInfo { hidden: true, manual_hidden: true, ..Default::default() });
+    t0.calc.visibility_changed(&mut t0.wb);
+    assert_eq!(t0.num("B1"), 20.0);
+
+    // 2. Workbook with direct SUBTOTAL and DefinedName-wrapped SUBTOTAL + transitive dependent.
+    let mut t = T::new();
+    t.set("A1", "H");
+    t.set("A2", "10");
+    t.set("A3", "20");
+    t.set("A4", "40");
+    t.wb.names.push(gridcraft_model::DefinedName {
+        name: "VisTotal".into(),
+        scope: None,
+        formula: "SUBTOTAL(109,Sheet1!$A$2:$A$4)".into(),
+        comment: String::new(),
+        hidden: false,
+    });
+    t.set("C1", "=SUBTOTAL(9,A2:A4)");
+    t.set("C2", "=VisTotal");
+    t.set("C3", "=C1+C2");
+    assert_eq!(t.num("C1"), 70.0);
+    assert_eq!(t.num("C2"), 70.0);
+    assert_eq!(t.num("C3"), 140.0);
+
+    // Filter out row 3 (0-based row 2, value 20) and manually hide row 4 (0-based row 3, value 40).
+    {
+        let sh = t.wb.sheet_mut(0).unwrap();
+        sh.rows.insert(2, gridcraft_model::LineInfo { hidden: true, filtered: true, ..Default::default() });
+        sh.rows.insert(3, gridcraft_model::LineInfo { hidden: true, manual_hidden: true, ..Default::default() });
+    }
+    t.calc.visibility_changed(&mut t.wb);
+    // SUBTOTAL(9,...) ignores filtered rows (20) -> 10 + 40 = 50.
+    // SUBTOTAL(109,...) via DefinedName ignores both filtered and manually hidden rows -> 10.
+    assert_eq!(t.num("C1"), 50.0);
+    assert_eq!(t.num("C2"), 10.0);
+    assert_eq!(t.num("C3"), 60.0);
+}

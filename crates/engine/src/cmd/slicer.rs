@@ -75,22 +75,25 @@ pub fn slicer_items(wb: &Workbook, sheet: usize, sl: &Slicer) -> Vec<(String, bo
         .collect()
 }
 
-/// Writes the slicer's current selection into the sheet filter and re-applies it.
+/// Writes the slicer's current selection into the table filter and re-applies it.
 fn reapply_slicer(wb: &mut Workbook, sheet: usize, id: u32) {
-    let info = wb.sheet(sheet).and_then(|sh| {
-        let sl = sh.slicers.iter().find(|s| s.id == id)?;
-        let t = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&sl.table))?;
-        let ci = t.column_index(&sl.column)?;
-        Some((t.range, t.range.start.col + ci as u32, sl.selected.clone()))
-    });
-    let Some((table_range, abs_col, selected)) = info else { return };
     {
         let Some(sh) = wb.sheet_mut(sheet) else { return };
-        let af = sh.autofilter.get_or_insert_with(|| AutoFilter { range: table_range, criteria: vec![] });
-        let off = abs_col.saturating_sub(af.range.start.col);
-        af.criteria.retain(|(o, _)| *o != off);
-        if let Some(values) = selected {
-            af.criteria.push((off, FilterCriterion::Values { values, blanks: false }));
+        let Some(sl) = sh.slicers.iter().find(|s| s.id == id).cloned() else { return };
+        let Some(t) = sh.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&sl.table)) else { return };
+        let Some(ci) = t.column_index(&sl.column) else { return };
+        let off = ci as u32;
+        let abs_col = t.range.start.col + off;
+        t.filter.retain(|(o, _)| *o != off);
+        if let Some(values) = sl.selected {
+            t.filter.push((off, FilterCriterion::Values { values, blanks: false }));
+        }
+        if let Some(af) = sh.autofilter.as_mut()
+            && af.range.start.col <= abs_col
+            && abs_col <= af.range.end.col
+        {
+            let aoff = abs_col - af.range.start.col;
+            af.criteria.retain(|(o, _)| *o != aoff);
         }
     }
     super::data::apply_filter(wb, sheet);
@@ -187,7 +190,7 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
             sl.selected = new_selected;
         }
         reapply_slicer(&mut cx.wb, sheet, id);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })
 }
@@ -200,7 +203,7 @@ fn slicer_select_all(s: &mut Session, p: &Json) -> Result<Json> {
             sl.selected = None;
         }
         reapply_slicer(&mut cx.wb, sheet, id);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })
 }
@@ -208,23 +211,31 @@ fn slicer_select_all(s: &mut Session, p: &Json) -> Result<Json> {
 fn slicer_delete(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
     let sheet = s.doc()?.wb.active_sheet;
-    // Absolute column of the slicer, so its filter criterion can be removed too.
-    let abs_col = s.doc().ok().and_then(|d| {
+    // Table/column and absolute column of the slicer, so its filter criterion can be removed too.
+    let target_info = s.doc().ok().and_then(|d| {
         let sh = d.wb.active()?;
         let sl = sh.slicers.get(idx)?;
         let t = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&sl.table))?;
         let ci = t.column_index(&sl.column)?;
-        Some(t.range.start.col + ci as u32)
+        Some((t.name.clone(), ci as u32, t.range.start.col + ci as u32))
     });
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
         sh.slicers.retain(|x| x.id != id);
-        if let (Some(abs), Some(af)) = (abs_col, sh.autofilter.as_mut()) {
-            let off = abs.saturating_sub(af.range.start.col);
-            af.criteria.retain(|(o, _)| *o != off);
+        if let Some((tname, off, abs)) = target_info {
+            if let Some(t) = sh.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&tname)) {
+                t.filter.retain(|(o, _)| *o != off);
+            }
+            if let Some(af) = sh.autofilter.as_mut()
+                && af.range.start.col <= abs
+                && abs <= af.range.end.col
+            {
+                let aoff = abs - af.range.start.col;
+                af.criteria.retain(|(o, _)| *o != aoff);
+            }
         }
         super::data::apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })
 }

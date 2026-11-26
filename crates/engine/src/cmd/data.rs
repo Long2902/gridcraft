@@ -333,8 +333,14 @@ fn do_sort(s: &mut Session, r: RangeRef, header: bool, keys: Vec<SortKey>, by_co
         // The object's own geometry (its top-left anchor cell, offset and size) is read from the
         // pre-sort `sh`; a two-cell object's bottom-right cell is derived from its size here so it
         // can be re-fitted to the lines it spans after the sort.
-        let objs: Vec<Anchor> =
-            sh.images.iter().map(|o| o.anchor).chain(sh.charts.iter().map(|o| o.anchor)).chain(sh.shapes.iter().map(|o| o.anchor)).collect();
+        let objs: Vec<Anchor> = sh
+            .images
+            .iter()
+            .map(|o| o.anchor)
+            .chain(sh.charts.iter().map(|o| o.anchor))
+            .chain(sh.shapes.iter().map(|o| o.anchor))
+            .chain(sh.controls.iter().map(|o| o.anchor))
+            .collect();
         let descs: Vec<(u32, u32, f32, f32)> = objs
             .iter()
             .map(|a| {
@@ -359,7 +365,16 @@ fn do_sort(s: &mut Session, r: RangeRef, header: bool, keys: Vec<SortKey>, by_co
             let row = body.start.row + i as u32;
             match h {
                 Some(info) => {
-                    shm.rows.insert(row, LineInfo { hidden: shm.rows.get(&row).is_some_and(|x| x.hidden), ..info });
+                    let cur = shm.rows.get(&row).copied().unwrap_or_default();
+                    shm.rows.insert(
+                        row,
+                        LineInfo {
+                            hidden: cur.hidden,
+                            filtered: cur.filtered,
+                            manual_hidden: cur.manual_hidden,
+                            ..info
+                        },
+                    );
                 }
                 None => {
                     if let Some(e) = shm.rows.get_mut(&row) {
@@ -369,13 +384,14 @@ fn do_sort(s: &mut Session, r: RangeRef, header: bool, keys: Vec<SortKey>, by_co
             }
         }
         // Re-anchor floating objects now that the row heights are final. `objs` was collected as
-        // images ++ charts ++ shapes, so the same index maps straight onto each vec.
+        // images ++ charts ++ shapes ++ controls, so the same index maps straight onto each vec.
         // Only objects anchored inside the sorted block move: within its lines on the sort axis
         // and within its span on the other axis (a picture beside the block stays put).
         let (b0, b1) = if by_cols { (body.start.col, body.end.col) } else { (body.start.row, body.end.row) };
         let (o0, o1) = if by_cols { (body.start.row, body.end.row) } else { (body.start.col, body.end.col) };
         let ni = shm.images.len();
         let nch = shm.charts.len();
+        let nsh = shm.shapes.len();
         for (i, (a, desc)) in objs.into_iter().zip(descs).enumerate() {
             let other = if by_cols { a.cell.row } else { a.cell.col };
             if other < o0 || other > o1 {
@@ -391,7 +407,11 @@ fn do_sort(s: &mut Session, r: RangeRef, header: bool, keys: Vec<SortKey>, by_co
                     if let Some(o) = shm.charts.get_mut(i - ni) {
                         o.anchor = na;
                     }
-                } else if let Some(o) = shm.shapes.get_mut(i - ni - nch) {
+                } else if i < ni + nch + nsh {
+                    if let Some(o) = shm.shapes.get_mut(i - ni - nch) {
+                        o.anchor = na;
+                    }
+                } else if let Some(o) = shm.controls.get_mut(i - ni - nch - nsh) {
                     o.anchor = na;
                 }
             }
@@ -443,28 +463,26 @@ fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
         s.doc()?.wb.sheet(sheet).and_then(|sh| sh.table_at(s.doc().map(|d| d.selection.active).unwrap_or_default()).map(|t| t.name.clone()));
     if let Some(name) = in_table {
         return edit(s, |cx| {
-            let sh = cx.sheet_mut(sheet)?;
-            if let Some(t) = sh.tables.iter_mut().find(|t| t.name == name) {
+            let mut cleared = false;
+            if let Some(t) = cx.sheet_mut(sheet)?.tables.iter_mut().find(|t| t.name == name) {
                 t.filter_button = !t.filter_button;
-                if !t.filter_button {
+                if !t.filter_button && !t.filter.is_empty() {
                     t.filter.clear();
+                    cleared = true;
                 }
+            }
+            if cleared {
+                apply_filter(&mut cx.wb, sheet);
+                cx.visibility_changed = true;
             }
             Ok(Json::Null)
         });
     }
     if has {
         return edit(s, |cx| {
-            let sh = cx.sheet_mut(sheet)?;
-            // Reveal only rows the filter hid; rows hidden by hand or by a collapsed group stay hidden.
-            let filtered: Vec<u32> = sh.rows.keys().copied().filter(|r| sh.is_row_filtered(*r)).collect();
-            sh.autofilter = None;
-            for r in filtered {
-                if let Some(info) = sh.rows.get_mut(&r) {
-                    info.hidden = false;
-                }
-            }
-            cx.structural = true;
+            cx.sheet_mut(sheet)?.autofilter = None;
+            apply_filter(&mut cx.wb, sheet);
+            cx.visibility_changed = true;
             Ok(json!({"filter": false}))
         });
     }
@@ -490,26 +508,68 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+enum FilterOwner {
+    SheetAutoFilter(RangeRef),
+    Table(usize, RangeRef),
+}
+
 fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
-    let sheet = s.doc()?.wb.active_sheet;
-    let Some(sh) = s.doc()?.wb.sheet(sheet) else { return Err(EngineError::NoDocument) };
-    let af = match &sh.autofilter {
-        Some(a) => a.clone(),
-        None => {
-            install_filter(s, &json!({}))?;
-            s.doc()?.wb.sheet(sheet).and_then(|sh| sh.autofilter.clone()).ok_or_else(|| EngineError::Other("no filter".into()))?
+    let sheet = target_sheet(s, p)?;
+    let ref_cell = cell_param_on(s, p, "cell", sheet)?
+        .or_else(|| str_param(p, "range").and_then(RangeRef::parse).map(|r| r.start))
+        .unwrap_or(s.doc()?.selection.active);
+
+    let owner = {
+        let d = s.doc()?;
+        let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+        if let Some(tname) = str_param(p, "table") {
+            let ti = sh
+                .tables
+                .iter()
+                .position(|t| t.name.eq_ignore_ascii_case(tname))
+                .ok_or_else(|| bad("data.filterBy", format!("no table named `{tname}`")))?;
+            let tr = sh.tables.get(ti).map(|t| t.range).unwrap_or_default();
+            Some(FilterOwner::Table(ti, tr))
+        } else if let Some(ti) = sh
+            .tables
+            .iter()
+            .position(|t| t.range.contains(ref_cell))
+            .filter(|_| sh.autofilter.as_ref().is_none_or(|af| !af.range.contains(ref_cell)))
+        {
+            let tr = sh.tables.get(ti).map(|t| t.range).unwrap_or_default();
+            Some(FilterOwner::Table(ti, tr))
+        } else {
+            sh.autofilter.as_ref().map(|af| FilterOwner::SheetAutoFilter(af.range))
         }
     };
-    let col = match col_param(p.get("column"), af.range.start.col) {
+
+    let owner = match owner {
+        Some(o) => o,
+        None => {
+            install_filter(s, &json!({}))?;
+            let af = s
+                .doc()?
+                .wb
+                .sheet(sheet)
+                .and_then(|sh| sh.autofilter.as_ref())
+                .ok_or_else(|| EngineError::Other("no filter".into()))?;
+            FilterOwner::SheetAutoFilter(af.range)
+        }
+    };
+
+    let filter_range = match &owner {
+        FilterOwner::SheetAutoFilter(r) | FilterOwner::Table(_, r) => *r,
+    };
+    let col = match col_param(p.get("column"), filter_range.start.col) {
         Some(c) => c,
         // A number too large to be a column is outside the filter range, not a missing parameter.
         None if p.get("column").is_some_and(|v| v.as_u64().is_some()) => return Err(bad("data.filterBy", "column outside the filter range")),
         None => return Err(bad("data.filterBy", "missing `column`")),
     };
-    if col < af.range.start.col || col > af.range.end.col {
+    if col < filter_range.start.col || col > filter_range.end.col {
         return Err(bad("data.filterBy", "column outside the filter range"));
     }
-    let off = col - af.range.start.col;
+    let off = col - filter_range.start.col;
     let crit = if bool_param(p, "clear").unwrap_or(false) {
         None
     } else if let Some(vals) = p.get("values").and_then(Json::as_array) {
@@ -532,30 +592,171 @@ fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     };
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        if let Some(a) = sh.autofilter.as_mut() {
-            a.criteria.retain(|(o, _)| *o != off);
-            if let Some(c) = crit.clone() {
-                a.criteria.push((off, c));
+        match owner {
+            FilterOwner::SheetAutoFilter(_) => {
+                if let Some(a) = sh.autofilter.as_mut() {
+                    a.criteria.retain(|(o, _)| *o != off);
+                    if let Some(c) = crit.clone() {
+                        a.criteria.push((off, c));
+                    }
+                }
+            }
+            FilterOwner::Table(ti, _) => {
+                if let Some(t) = sh.tables.get_mut(ti) {
+                    t.filter.retain(|(o, _)| *o != off);
+                    if let Some(c) = crit.clone() {
+                        t.filter.push((off, c));
+                    }
+                }
             }
         }
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })?;
     let hidden = s.doc()?.wb.sheet(sheet).map(|sh| sh.rows.values().filter(|r| r.hidden).count()).unwrap_or(0);
     Ok(json!({"hiddenRows": hidden}))
 }
 
+fn starts_with_lower(haystack: &str, needle_lower: &str) -> bool {
+    let mut h_iter = haystack.chars().flat_map(char::to_lowercase);
+    for nc in needle_lower.chars() {
+        if h_iter.next() != Some(nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_ci_no_alloc(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_ascii && haystack.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack.as_bytes().windows(nb.len()).any(|w| w.iter().zip(nb).all(|(h, n)| h.to_ascii_lowercase() == *n));
+    }
+    haystack.char_indices().any(|(idx, _)| haystack.get(idx..).is_some_and(|tail| starts_with_lower(tail, needle_lower)))
+}
+
+fn starts_with_ci_no_alloc(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_ascii && haystack.is_ascii() {
+        return haystack.get(..needle_lower.len()).is_some_and(|p| p.eq_ignore_ascii_case(needle_lower));
+    }
+    starts_with_lower(haystack, needle_lower)
+}
+
+fn ends_with_ci_no_alloc(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_ascii && haystack.is_ascii() {
+        return haystack
+            .len()
+            .checked_sub(needle_lower.len())
+            .and_then(|i| haystack.get(i..))
+            .is_some_and(|p| p.eq_ignore_ascii_case(needle_lower));
+    }
+    haystack.char_indices().rev().any(|(idx, _)| {
+        haystack.get(idx..).is_some_and(|tail| {
+            let mut h = tail.chars().flat_map(char::to_lowercase);
+            needle_lower.chars().all(|nc| h.next() == Some(nc)) && h.next().is_none()
+        })
+    })
+}
+
+enum CompiledSingleCustom {
+    MatchAll,
+    MatchNone,
+    Substring { needle_lower: String, ascii: bool, negate: bool },
+    Prefix { needle_lower: String, ascii: bool, negate: bool },
+    Suffix { needle_lower: String, ascii: bool, negate: bool },
+    General { op: String, crit: String, crit_lower: String, crit_num: Option<f64> },
+}
+
+impl CompiledSingleCustom {
+    fn compile(op: &str, crit: &str) -> Self {
+        match op {
+            "=" | "<>" => {
+                let negate = op == "<>";
+                if !crit.is_empty() && crit.bytes().all(|b| b == b'*') {
+                    return if negate { Self::MatchNone } else { Self::MatchAll };
+                }
+                if crit.contains('*') && !crit.contains('?') && !crit.contains('~') {
+                    let lead = crit.starts_with('*');
+                    let trail = crit.ends_with('*');
+                    let inner = crit.trim_matches('*');
+                    if !inner.contains('*') {
+                        let needle_lower = inner.to_lowercase();
+                        let ascii = needle_lower.is_ascii();
+                        return match (lead, trail) {
+                            (true, true) => Self::Substring { needle_lower, ascii, negate },
+                            (false, true) => Self::Prefix { needle_lower, ascii, negate },
+                            (true, false) => Self::Suffix { needle_lower, ascii, negate },
+                            (false, false) => Self::General {
+                                op: op.to_string(),
+                                crit: crit.to_string(),
+                                crit_lower: crit.to_lowercase(),
+                                crit_num: gridcraft_core::parse::parse_number_text(crit),
+                            },
+                        };
+                    }
+                }
+                Self::General {
+                    op: op.to_string(),
+                    crit: crit.to_string(),
+                    crit_lower: crit.to_lowercase(),
+                    crit_num: gridcraft_core::parse::parse_number_text(crit),
+                }
+            }
+            "contains" | "notContains" => {
+                let needle_lower = crit.to_lowercase();
+                let ascii = needle_lower.is_ascii();
+                Self::Substring { needle_lower, ascii, negate: op == "notContains" }
+            }
+            "beginsWith" => {
+                let needle_lower = crit.to_lowercase();
+                let ascii = needle_lower.is_ascii();
+                Self::Prefix { needle_lower, ascii, negate: false }
+            }
+            "endsWith" => {
+                let needle_lower = crit.to_lowercase();
+                let ascii = needle_lower.is_ascii();
+                Self::Suffix { needle_lower, ascii, negate: false }
+            }
+            _ => Self::General {
+                op: op.to_string(),
+                crit: crit.to_string(),
+                crit_lower: crit.to_lowercase(),
+                crit_num: gridcraft_core::parse::parse_number_text(crit),
+            },
+        }
+    }
+
+    fn matches(&self, v: &Value, text: &str) -> bool {
+        match self {
+            Self::MatchAll => true,
+            Self::MatchNone => false,
+            Self::Substring { needle_lower, ascii, negate } => contains_ci_no_alloc(text, needle_lower, *ascii) ^ *negate,
+            Self::Prefix { needle_lower, ascii, negate } => starts_with_ci_no_alloc(text, needle_lower, *ascii) ^ *negate,
+            Self::Suffix { needle_lower, ascii, negate } => ends_with_ci_no_alloc(text, needle_lower, *ascii) ^ *negate,
+            Self::General { op, crit, crit_lower, crit_num } => custom_ok_precomputed(v, text, op, crit, crit_lower, *crit_num),
+        }
+    }
+}
+
 /// Does a value pass a custom comparison (`>`, `=*abc*`, `<>x`…)?
-fn custom_ok(v: &Value, text: &str, op: &str, crit: &str) -> bool {
-    let num = gridcraft_core::parse::parse_number_text(crit);
+fn custom_ok_precomputed(v: &Value, text: &str, op: &str, crit: &str, crit_lower: &str, num: Option<f64>) -> bool {
     let cmp = match (v.as_f64(), num) {
         (Some(a), Some(b)) => a.partial_cmp(&b),
         // A numeric ordering comparison only matches numbers; blanks and text never do.
         (None, Some(_)) if matches!(op, "<" | "<=" | ">" | ">=") => None,
         _ => Some(gridcraft_core::compare_text(text, crit)),
     };
-    let wild = || super::edit::wildcard(&text.to_lowercase(), &crit.to_lowercase());
+    let wild = || super::edit::wildcard(&text.to_lowercase(), crit_lower);
     match op {
         "=" => {
             if crit.contains(['*', '?']) {
@@ -575,111 +776,238 @@ fn custom_ok(v: &Value, text: &str, op: &str, crit: &str) -> bool {
         "<" => cmp == Some(Ordering::Less),
         ">=" => matches!(cmp, Some(Ordering::Greater | Ordering::Equal)),
         "<=" => matches!(cmp, Some(Ordering::Less | Ordering::Equal)),
-        "beginsWith" => text.to_lowercase().starts_with(&crit.to_lowercase()),
-        "endsWith" => text.to_lowercase().ends_with(&crit.to_lowercase()),
-        "contains" => text.to_lowercase().contains(&crit.to_lowercase()),
-        "notContains" => !text.to_lowercase().contains(&crit.to_lowercase()),
         _ => true,
     }
 }
 
-/// Hides rows of the autofilter range that fail any criterion.
-pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
-    let Some(sh) = wb.sheet(sheet) else { return };
-    let Some(af) = sh.autofilter.clone() else { return };
-    let r = af.range;
-    let mut hide = Vec::new();
-    // Precompute per-criterion top10 threshold and average once, not per row.
-    let mut col_stats: std::collections::HashMap<usize, (Option<f64>, f64)> = std::collections::HashMap::new();
-    for (i, (off, c)) in af.criteria.iter().enumerate() {
-        if matches!(c, FilterCriterion::Top10 { .. } | FilterCriterion::AboveAverage(_)) {
-            let col = r.start.col + off;
-            let mut nums: Vec<f64> = (r.start.row + 1..=r.end.row).filter_map(|row| sh.value(CellRef::new(row, col)).as_f64()).collect();
-            let avg = if nums.is_empty() { 0.0 } else { nums.iter().sum::<f64>() / nums.len() as f64 };
-            let thr = match c {
+enum CompiledCriterion {
+    Values { values: Vec<String>, blanks: bool },
+    Custom { a: CompiledSingleCustom, b: Option<CompiledSingleCustom>, and: bool },
+    Top10 { bottom: bool, thr: Option<f64> },
+    AboveAverage { above: bool, avg: f64 },
+    FillColor(Color),
+    FontColor(Color),
+    Icon,
+}
+
+fn cell_text_cow<'a>(wb: &Workbook, sh: &'a Sheet, c: CellRef) -> std::borrow::Cow<'a, str> {
+    match sh.value_ref(c) {
+        None | Some(Value::Empty) => std::borrow::Cow::Borrowed(""),
+        Some(Value::Text(s)) => {
+            let fmt = wb.styles.get(sh.style_id(c)).num_fmt.as_str();
+            if fmt == "General" || fmt == "@" {
+                std::borrow::Cow::Borrowed(&**s)
+            } else {
+                std::borrow::Cow::Owned(crate::display::cell_text(wb, sh, c))
+            }
+        }
+        Some(_) => std::borrow::Cow::Owned(crate::display::cell_text(wb, sh, c)),
+    }
+}
+
+fn evaluate_filter_block(
+    wb: &Workbook,
+    sh: &Sheet,
+    r0: u32,
+    r1: u32,
+    base_col: u32,
+    criteria: &[(u32, FilterCriterion)],
+    hide_rows: &mut std::collections::HashSet<u32>,
+) {
+    if criteria.is_empty() || r1 < r0 {
+        return;
+    }
+    let compiled: Vec<(u32, CompiledCriterion)> = criteria
+        .iter()
+        .map(|(off, c)| {
+            let col = base_col + off;
+            let cc = match c {
+                FilterCriterion::Values { values, blanks } => CompiledCriterion::Values { values: values.clone(), blanks: *blanks },
+                FilterCriterion::Custom { a, b, and } => CompiledCriterion::Custom {
+                    a: CompiledSingleCustom::compile(&a.0, &a.1),
+                    b: b.as_ref().map(|x| CompiledSingleCustom::compile(&x.0, &x.1)),
+                    and: *and,
+                },
                 FilterCriterion::Top10 { bottom, percent, count } => {
+                    let mut nums: Vec<f64> = (r0..=r1).filter_map(|row| sh.value_ref(CellRef::new(row, col)).and_then(Value::as_f64)).collect();
                     nums.sort_by(|a, b| if *bottom { a.partial_cmp(b) } else { b.partial_cmp(a) }.unwrap_or(Ordering::Equal));
                     let k = if *percent { ((nums.len() as f64) * (*count as f64) / 100.0).ceil() as usize } else { *count as usize };
                     let k = k.clamp(1, nums.len().max(1));
-                    nums.get(k - 1).copied()
+                    CompiledCriterion::Top10 { bottom: *bottom, thr: nums.get(k - 1).copied() }
                 }
-                _ => None,
+                FilterCriterion::AboveAverage(above) => {
+                    let nums: Vec<f64> = (r0..=r1).filter_map(|row| sh.value_ref(CellRef::new(row, col)).and_then(Value::as_f64)).collect();
+                    let avg = if nums.is_empty() { 0.0 } else { nums.iter().sum::<f64>() / nums.len() as f64 };
+                    CompiledCriterion::AboveAverage { above: *above, avg }
+                }
+                FilterCriterion::FillColor(col_c) => CompiledCriterion::FillColor(*col_c),
+                FilterCriterion::FontColor(col_c) => CompiledCriterion::FontColor(*col_c),
+                FilterCriterion::Icon { .. } => CompiledCriterion::Icon,
             };
-            col_stats.insert(i, (thr, avg));
-        }
-    }
-    for row in r.start.row + 1..=r.end.row {
+            (col, cc)
+        })
+        .collect();
+
+    for row in r0..=r1 {
         let mut visible = true;
-        for (i, (off, crit)) in af.criteria.iter().enumerate() {
-            let c = CellRef::new(row, r.start.col + off);
-            let v = sh.value(c);
-            let text = crate::display::cell_text(wb, sh, c);
+        for (col, crit) in &compiled {
+            let c = CellRef::new(row, *col);
             let ok = match crit {
-                FilterCriterion::Values { values, blanks } => {
-                    if v.is_empty() {
+                CompiledCriterion::Custom { a: CompiledSingleCustom::MatchAll, b: None, .. } => true,
+                CompiledCriterion::Custom { a: CompiledSingleCustom::MatchNone, b: None, .. } => false,
+                CompiledCriterion::Values { values, blanks } => {
+                    let v_ref = sh.value_ref(c).unwrap_or(&Value::Empty);
+                    if v_ref.is_empty() {
                         *blanks
                     } else {
-                        values.iter().any(|x| x.eq_ignore_ascii_case(&text) || x.eq_ignore_ascii_case(&v.display()))
+                        let text = cell_text_cow(wb, sh, c);
+                        values.iter().any(|x| x.eq_ignore_ascii_case(&text) || x.eq_ignore_ascii_case(&v_ref.display()))
                     }
                 }
-                FilterCriterion::Custom { a, b, and } => {
-                    let x = custom_ok(&v, &text, &a.0, &a.1);
+                CompiledCriterion::Custom { a, b, and } => {
+                    let v_ref = sh.value_ref(c).unwrap_or(&Value::Empty);
+                    let text = cell_text_cow(wb, sh, c);
+                    let x = a.matches(v_ref, &text);
                     match b {
-                        Some(b) => {
-                            let y = custom_ok(&v, &text, &b.0, &b.1);
-                            if *and { x && y } else { x || y }
+                        Some(b_comp) => {
+                            if *and && !x {
+                                false
+                            } else if !*and && x {
+                                true
+                            } else {
+                                b_comp.matches(v_ref, &text)
+                            }
                         }
                         None => x,
                     }
                 }
-                FilterCriterion::Top10 { bottom, .. } => match (v.as_f64(), col_stats.get(&i)) {
-                    (Some(n), Some((thr, _))) => {
-                        let thr = thr.unwrap_or(n);
-                        if *bottom { n <= thr } else { n >= thr }
+                CompiledCriterion::Top10 { bottom, thr } => match sh.value_ref(c).and_then(Value::as_f64) {
+                    Some(n) => {
+                        let t = thr.unwrap_or(n);
+                        if *bottom { n <= t } else { n >= t }
                     }
-                    _ => false,
+                    None => false,
                 },
-                FilterCriterion::AboveAverage(above) => match (v.as_f64(), col_stats.get(&i)) {
-                    (Some(n), Some((_, avg))) => {
+                CompiledCriterion::AboveAverage { above, avg } => match sh.value_ref(c).and_then(Value::as_f64) {
+                    Some(n) => {
                         if *above {
                             n > *avg
                         } else {
                             n < *avg
                         }
                     }
-                    _ => false,
+                    None => false,
                 },
-                FilterCriterion::FillColor(col) => wb.styles.get(sh.style_id(c)).fill.fg == *col,
-                FilterCriterion::FontColor(col) => wb.styles.get(sh.style_id(c)).font.color == *col,
-                // Icons are not evaluated here: the row keeps its current visibility.
-                FilterCriterion::Icon { .. } => !sh.is_row_hidden(row),
+                CompiledCriterion::FillColor(col_c) => wb.styles.get(sh.style_id(c)).fill.fg == *col_c,
+                CompiledCriterion::FontColor(col_c) => wb.styles.get(sh.style_id(c)).font.color == *col_c,
+                CompiledCriterion::Icon => !sh.is_row_hidden(row),
             };
             if !ok {
                 visible = false;
                 break;
             }
         }
-        hide.push((row, !visible));
-    }
-    let Some(shm) = wb.sheet_mut(sheet) else { return };
-    for (row, h) in hide {
-        if h {
-            shm.rows.entry(row).or_default().hidden = true;
-        } else if let Some(e) = shm.rows.get_mut(&row) {
-            e.hidden = false;
+        if !visible {
+            hide_rows.insert(row);
         }
     }
 }
 
-fn clear_filter(s: &mut Session, _: &Json) -> Result<Json> {
-    let sheet = s.doc()?.wb.active_sheet;
+/// Evaluates both `Sheet::autofilter` and every `Table::filter` on `sheet`, hiding data rows that
+/// fail any criterion (never hiding table header or totals rows) while preserving `manual_hidden`
+/// and collapsed outline groups.
+pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
+    let (hide_rows, managed_spans) = {
+        let Some(sh) = wb.sheet(sheet) else { return };
+        let mut hide_rows = std::collections::HashSet::new();
+        let mut managed_spans: Vec<(u32, u32)> = Vec::new();
+
+        if let Some(af) = &sh.autofilter {
+            let r0 = af.range.start.row.saturating_add(1);
+            // Never hide a table's totals row when an autofilter shares the table's range.
+            let mut r1 = af.range.end.row;
+            if sh.tables.iter().any(|t| t.totals_row && t.range == af.range) {
+                r1 = r1.saturating_sub(1);
+            }
+            if r1 >= r0 {
+                managed_spans.push((r0, r1));
+                evaluate_filter_block(wb, sh, r0, r1, af.range.start.col, &af.criteria, &mut hide_rows);
+            }
+        }
+
+        for t in &sh.tables {
+            if let Some(dr) = t.data_range() {
+                managed_spans.push((dr.start.row, dr.end.row));
+                evaluate_filter_block(wb, sh, dr.start.row, dr.end.row, t.range.start.col, &t.filter, &mut hide_rows);
+            }
+        }
+        (hide_rows, managed_spans)
+    };
+
+    let Some(shm) = wb.sheet_mut(sheet) else { return };
+    // Outline groups whose summary row is collapsed continue hiding their detail rows.
+    let collapsed_groups: Vec<outline::OutlineGroup> = outline::groups(&shm.rows)
+        .into_iter()
+        .filter(|g| shm.rows.get(&g.summary()).is_some_and(|e| e.collapsed))
+        .collect();
+    let is_outline_hidden = |row: u32| collapsed_groups.iter().any(|g| g.contains(row));
+    let in_managed = |row: u32| managed_spans.iter().any(|&(a, b)| row >= a && row <= b);
+
+    // Reveal rows previously hidden by a filter that now pass all criteria.
+    let mut to_remove = Vec::new();
+    for (&row, e) in shm.rows.iter_mut() {
+        if hide_rows.contains(&row) {
+            continue;
+        }
+        let was_legacy_filter_hidden = in_managed(row) && e.hidden && !e.manual_hidden && e.outline == 0 && !e.collapsed;
+        if e.filtered || was_legacy_filter_hidden {
+            e.filtered = false;
+            if !e.manual_hidden && !is_outline_hidden(row) {
+                e.hidden = false;
+            }
+            if *e == LineInfo::default() {
+                to_remove.push(row);
+            }
+        }
+    }
+    for row in to_remove {
+        shm.rows.remove(&row);
+    }
+
+    // Mark and hide rows that failed active criteria.
+    for row in hide_rows {
+        let e = shm.rows.entry(row).or_default();
+        e.filtered = true;
+        e.hidden = true;
+    }
+}
+
+fn clear_filter(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = target_sheet(s, p)?;
+    let active = s.doc()?.selection.active;
+    let table_param = str_param(p, "table").map(str::to_string);
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        if let Some(a) = sh.autofilter.as_mut() {
-            a.criteria.clear();
+        if let Some(tname) = &table_param {
+            if let Some(t) = sh.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(tname)) {
+                t.filter.clear();
+            }
+        } else if let Some(t) = sh.tables.iter_mut().find(|t| t.range.contains(active)) {
+            t.filter.clear();
+            if let Some(af) = sh.autofilter.as_mut().filter(|af| af.range.contains(active)) {
+                af.criteria.clear();
+            }
+        } else {
+            if let Some(a) = sh.autofilter.as_mut() {
+                a.criteria.clear();
+            } else {
+                for t in &mut sh.tables {
+                    t.filter.clear();
+                }
+            }
         }
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })
 }
@@ -688,19 +1016,24 @@ fn reapply(s: &mut Session, _: &Json) -> Result<Json> {
     let sheet = s.doc()?.wb.active_sheet;
     edit(s, |cx| {
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.visibility_changed = true;
         Ok(Json::Null)
     })
 }
 
-/// Distinct display values of a filter column (for the dropdown list).
-pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool)> {
-    let Some(sh) = wb.sheet(sheet) else { return vec![] };
-    let Some(af) = &sh.autofilter else { return vec![] };
-    let off = col.saturating_sub(af.range.start.col);
-    let selected: Option<&FilterCriterion> = af.criteria.iter().find(|(o, _)| *o == off).map(|(_, c)| c);
+fn collect_distinct_filter_values(
+    wb: &Workbook,
+    sh: &Sheet,
+    r0: u32,
+    r1: u32,
+    col: u32,
+    selected: Option<&FilterCriterion>,
+) -> Vec<(String, bool)> {
+    if r1 < r0 {
+        return vec![];
+    }
     let mut seen = std::collections::BTreeMap::new();
-    for row in af.range.start.row + 1..=af.range.end.row.min(af.range.start.row + 1_000_000) {
+    for row in r0..=r1.min(r0.saturating_add(1_000_000)) {
         let c = CellRef::new(row, col);
         let v = sh.value(c);
         let t = if v.is_empty() { "(Blanks)".to_string() } else { crate::display::cell_text(wb, sh, c) };
@@ -717,6 +1050,37 @@ pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool
         seen.entry((sort_key(&v), t)).or_insert(on);
     }
     seen.into_iter().map(|((_, t), on)| (t, on)).collect()
+}
+
+/// Distinct display values of the filter or table column at `at` (for the header dropdown list).
+pub fn filter_values_at(wb: &Workbook, sheet: usize, at: CellRef) -> Vec<(String, bool)> {
+    let Some(sh) = wb.sheet(sheet) else { return vec![] };
+    if let Some(t) = sh.tables.iter().find(|t| t.range.contains(at))
+        && sh.autofilter.as_ref().is_none_or(|af| !af.range.contains(at))
+    {
+        let Some(dr) = t.data_range() else { return vec![] };
+        let off = at.col.saturating_sub(t.range.start.col);
+        let selected = t.filter.iter().find(|(o, _)| *o == off).map(|(_, c)| c);
+        return collect_distinct_filter_values(wb, sh, dr.start.row, dr.end.row, at.col, selected);
+    }
+    filter_values(wb, sheet, at.col)
+}
+
+/// Distinct display values of a filter column (for the dropdown list).
+pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool)> {
+    let Some(sh) = wb.sheet(sheet) else { return vec![] };
+    if let Some(af) = sh.autofilter.as_ref().filter(|af| col >= af.range.start.col && col <= af.range.end.col) {
+        let off = col - af.range.start.col;
+        let selected = af.criteria.iter().find(|(o, _)| *o == off).map(|(_, c)| c);
+        return collect_distinct_filter_values(wb, sh, af.range.start.row + 1, af.range.end.row, col, selected);
+    }
+    if let Some(t) = sh.tables.iter().find(|t| col >= t.range.start.col && col <= t.range.end.col) {
+        let Some(dr) = t.data_range() else { return vec![] };
+        let off = col - t.range.start.col;
+        let selected = t.filter.iter().find(|(o, _)| *o == off).map(|(_, c)| c);
+        return collect_distinct_filter_values(wb, sh, dr.start.row, dr.end.row, col, selected);
+    }
+    vec![]
 }
 
 /// Case-sensitive tie-break for text that is equal ignoring case: as in Excel, lowercase sorts
@@ -1210,6 +1574,7 @@ fn detail(s: &mut Session, p: &Json, hide: bool) -> Result<Json> {
                 e.collapsed = false;
             }
         }
+        map.retain(|_, e| *e != LineInfo::default());
         cx.structural = true;
         Ok(Json::Null)
     })
@@ -1217,11 +1582,16 @@ fn detail(s: &mut Session, p: &Json, hide: bool) -> Result<Json> {
 
 /// Hides or shows an outline line. A line shown with a zero size (files that hide columns as
 /// `width="0" hidden="1"`) gets the default size back, as Unhide does; otherwise + would mark the
-/// group expanded and leave it invisible (#1714).
+/// group expanded and leave it invisible (#1714). Filtered or manually hidden lines remain hidden
+/// when an outline group expands.
 fn set_hidden(e: &mut LineInfo, hidden: bool) {
-    e.hidden = hidden;
-    if !hidden && e.size == Some(0.0) {
-        e.size = None;
+    if hidden {
+        e.hidden = true;
+    } else if !e.filtered && !e.manual_hidden {
+        e.hidden = false;
+        if e.size == Some(0.0) {
+            e.size = None;
+        }
     }
 }
 
@@ -1250,6 +1620,7 @@ fn show_levels(s: &mut Session, p: &Json) -> Result<Json> {
             for g in groups {
                 map.entry(g.summary()).or_default().collapsed = g.level >= n;
             }
+            map.retain(|_, e| *e != LineInfo::default());
         }
         cx.structural = true;
         Ok(Json::Null)
@@ -1340,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_by_inside_a_table_installs_the_autofilter_and_keeps_the_button() {
+    fn filter_by_inside_a_table_filters_table_directly_and_keeps_the_button() {
         for sel in [json!({"cell": "A1"}), json!({"cell": "A2"}), json!({"range": "A1:A3"})] {
             let mut s = Session::new();
             s.new_workbook();
@@ -1349,7 +1720,8 @@ mod tests {
             s.execute("selection.set", sel.clone()).unwrap();
             s.execute("data.filterBy", json!({"column": "A", "values": ["a"]})).unwrap();
             let sh = s.doc().unwrap().wb.active().unwrap();
-            assert_eq!(sh.autofilter.as_ref().map(|a| a.range.a1()), Some("A1:A3".to_string()), "{sel}");
+            assert!(sh.autofilter.is_none(), "{sel}");
+            assert_eq!(sh.tables[0].filter.len(), 1, "{sel}");
             assert!(sh.tables[0].filter_button, "{sel}");
             assert!(!sh.is_row_hidden(1), "{sel}");
             assert!(sh.is_row_hidden(2), "{sel}");

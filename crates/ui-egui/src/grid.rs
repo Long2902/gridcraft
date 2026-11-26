@@ -764,6 +764,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
         let mirror_to = painter.add(egui::Shape::Noop);
         mirror_painted(ui.ctx(), painter.layer_id(), mirror_from.0..mirror_to.0, &geo, &objects);
     }
+    crate::control_box::paint_controls(app, &painter, &geo, sh, &t);
     if geo.paper.is_some() {
         crate::paper_view::paint_rulers(app, &painter, rect, &geo, &t);
     }
@@ -783,6 +784,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
         interact(app, ui, &resp, &geo, sh, &wb);
     }
     crate::text_box::show(app, ui, &geo, sh);
+    crate::control_box::show(app, ui, &geo, sh);
     if app.editor.as_ref().is_some_and(|e| !e.from_formula_bar) {
         in_cell_editor(app, ui, &geo, sh, &wb);
     }
@@ -1402,14 +1404,23 @@ pub(crate) fn paint_quadrant(
     let mut buttons: Vec<(CellRef, bool)> = Vec::new();
     if let Some(af) = &sh.autofilter {
         for col in af.range.start.col..=af.range.end.col {
-            let active = af.criteria.iter().any(|(o, _)| af.range.start.col + o == col);
+            let active = af.criteria.iter().any(|(o, crit)| af.range.start.col + o == col && !criterion_is_wildcard_all(crit));
             buttons.push((CellRef::new(af.range.start.row, col), active));
         }
     }
     for tb in &sh.tables {
         if tb.filter_button && tb.header_row {
+            let table_has_filtered_rows = !tb.filter.is_empty()
+                && tb
+                    .data_range()
+                    .is_some_and(|dr| sh.rows.range(dr.start.row..=dr.end.row).any(|(_, info)| info.filtered));
             for col in tb.range.start.col..=tb.range.end.col {
-                buttons.push((CellRef::new(tb.range.start.row, col), false));
+                let off = col - tb.range.start.col;
+                let active = tb
+                    .filter
+                    .iter()
+                    .any(|(o, crit)| *o == off && (!criterion_is_wildcard_all(crit) || table_has_filtered_rows));
+                buttons.push((CellRef::new(tb.range.start.row, col), active));
             }
         }
     }
@@ -1422,6 +1433,14 @@ pub(crate) fn paint_quadrant(
         p.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::from_gray(170)), StrokeKind::Inside);
         crate::icons::paint(p, r.shrink(1.5), if active { crate::icons::Icon::Filter } else { crate::icons::Icon::Chevron }, Color32::from_gray(70));
     }
+}
+
+fn criterion_is_wildcard_all(c: &gridcraft_engine::model::FilterCriterion) -> bool {
+    matches!(
+        c,
+        gridcraft_engine::model::FilterCriterion::Custom { a: (op, val), b: None, .. }
+            if (op.is_empty() || op == "=" || op == "equal") && !val.is_empty() && val.bytes().all(|ch| ch == b'*')
+    )
 }
 
 pub fn filter_button_rect(geo: &Geo, sh: &Sheet, c: CellRef) -> Rect {
@@ -1807,7 +1826,7 @@ const OBJECT_RESIZE_RADIUS: f32 = 10.0;
 
 fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &Geo, sh: &Sheet, wb: &Workbook) {
     // Text selection and editing must not also move the object or edit worksheet cells.
-    if app.text_box_editor.is_some() || app.grid.hf_edit.is_some() {
+    if app.text_box_editor.is_some() || app.control_editor.is_some() || app.grid.hf_edit.is_some() {
         return;
     }
     let ctx = ui.ctx().clone();
@@ -1856,6 +1875,8 @@ fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &
         let near_object_corner = app.grid.drag == Drag::None && near_corner;
         if near_object_corner || matches!(app.grid.drag, Drag::Object { resize: true, .. }) {
             ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+        } else if app.session.draw_tool.is_empty() && crate::control_box::hit(geo, sh, p).is_some() {
+            ctx.set_cursor_icon(CursorIcon::Text);
         } else if near_col_edge {
             ctx.set_cursor_icon(CursorIcon::ResizeColumn);
         } else if near_row_edge {
@@ -1921,6 +1942,19 @@ fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, geo: &
             }
             return;
         }
+    }
+    // Worksheet controls (`SheetControl::TextBox`) take clicks before slicers, floating objects, and cells.
+    let ctrl_hit_pos = if resp.drag_started() {
+        pointer.press_origin().map(|p| geo.mirror_pos(p)).or(pos)
+    } else {
+        pos
+    };
+    if (pointer.primary_pressed() || primary_clicked || resp.drag_started())
+        && let Some(p) = ctrl_hit_pos
+        && let Some(ctrl_id) = crate::control_box::hit(geo, sh, p)
+    {
+        app.begin_control_edit(ctrl_id);
+        return;
     }
     // A plain click on a slicer value tile toggles it (Ctrl/Cmd for multi-select); the clear
     // button resets it. Runs before the generic object select/drag so tiles stay clickable.
@@ -2598,8 +2632,13 @@ fn select_ranges(app: &mut SheetApp, r: RangeRef, add: bool, active: CellRef) {
 /// Grid keyboard handling when no text field has focus.
 fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
     // Focus left on an editor that no longer exists goes back to the grid.
-    let stale = [egui::Id::new("gridcraft.cell_editor"), egui::Id::new("gridcraft.formula_bar"), crate::text_box::editor_id()];
-    let editing = app.editor.is_some() || app.text_box_editor.is_some();
+    let stale = [
+        egui::Id::new("gridcraft.cell_editor"),
+        egui::Id::new("gridcraft.formula_bar"),
+        crate::text_box::editor_id(),
+        crate::control_box::editor_id(),
+    ];
+    let editing = app.editor.is_some() || app.text_box_editor.is_some() || app.control_editor.is_some();
     if !editing && ctx.memory(|m| m.focused()).is_some_and(|f| stale.contains(&f)) {
         resp.request_focus();
     }
@@ -2777,27 +2816,9 @@ fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool)
     let si = wb.active_sheet;
     let Some(sh) = wb.sheet(si) else { return };
     let _ = geo;
-    // Tables get an autofilter on demand.
     let table_range = filter_table_range(sh, col, row);
-    if sh.autofilter.is_none()
-        && let Some(r) = table_range
-    {
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        if let Some(sh2) = app.session.active().and_then(|d| d.wb.active()).map(|s| s.autofilter.is_some())
-            && !sh2
-        {
-            let d = app.session.active_mut();
-            if let Some(d) = d {
-                let wbm = Arc::make_mut(&mut d.wb);
-                if let Some(s) = wbm.sheet_mut(si) {
-                    s.autofilter = Some(gridcraft_engine::model::AutoFilter { range: r, criteria: vec![] });
-                }
-            }
-        }
-    }
-    let wb = app.session.active().map(|d| d.wb.clone()).unwrap_or(wb);
-    let values = gridcraft_engine::cmd::data::filter_values(&wb, si, col);
+    let header_cell = CellRef::new(row, col);
+    let values = gridcraft_engine::cmd::data::filter_values_at(&wb, si, header_cell);
     let key = egui::Id::new(("filter_sel", col));
     let search_key = egui::Id::new(("filter_search", col));
     let buttons_key = egui::Id::new(("filter_buttons", col));
@@ -2811,14 +2832,18 @@ fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool)
     let response = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(230.0);
+            let sort_params = match table_range {
+                Some(tr) => json!({"column": col_to_letters(col), "range": tr.a1()}),
+                None => json!({"column": col_to_letters(col)}),
+            };
             let ascending = ui.button("↑  Sort Ascending");
             if ascending.clicked() {
-                let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
+                let _ = app.run("data.sortAscending", sort_params.clone());
                 close = true;
             }
             let descending = ui.button("↓  Sort Descending");
             if descending.clicked() {
-                let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
+                let _ = app.run("data.sortDescending", sort_params);
                 close = true;
             }
             ui.separator();
@@ -2856,7 +2881,13 @@ fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool)
             ui.horizontal(|ui| {
                 let clear = ui.button("Clear Filter");
                 if clear.clicked() {
-                    let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                    let mut p = json!({"column": col_to_letters(col), "clear": true});
+                    if table_range.is_some()
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("cell".into(), json!(header_cell.a1()));
+                    }
+                    let _ = app.run("data.filterBy", p);
                     close = true;
                 }
                 // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
@@ -2866,11 +2897,16 @@ fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool)
                 if apply.clicked() || (enter && any) {
                     let blanks = checks.iter().any(|(v, on)| v == "(Blanks)" && *on);
                     let vals: Vec<String> = checks.iter().filter(|(v, on)| *on && v != "(Blanks)").map(|(v, _)| v.clone()).collect();
-                    let p = if checks.iter().all(|(_, b)| *b) {
+                    let mut p = if checks.iter().all(|(_, b)| *b) {
                         json!({"column": col_to_letters(col), "clear": true})
                     } else {
                         json!({"column": col_to_letters(col), "values": vals, "blanks": blanks})
                     };
+                    if table_range.is_some()
+                        && let Some(obj) = p.as_object_mut()
+                    {
+                        obj.insert("cell".into(), json!(header_cell.a1()));
+                    }
                     let _ = app.run("data.filterBy", p);
                     close = true;
                 }
@@ -2942,7 +2978,7 @@ fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                             if let Some(d) = app.session.active() {
                                 let a = d.selection.active;
                                 let text = d.wb.active().map(|sh| gridcraft_engine::display::cell_text(&d.wb, sh, a)).unwrap_or_default();
-                                let has = d.wb.active().is_some_and(|sh| sh.autofilter.is_some());
+                                let has = d.wb.active().is_some_and(|sh| sh.autofilter.is_some() || sh.table_at(a).is_some());
                                 if !has {
                                     let _ = app.run("data.filter", json!({}));
                                 }

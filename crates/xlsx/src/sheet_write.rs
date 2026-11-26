@@ -114,15 +114,24 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
     let mut s = format!("{XML_DECL}<worksheet xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\">");
     // sheetPr
     let fit = sheet.print.fit_to.is_some();
-    if sheet.tab_color.is_some() || fit {
-        s.push_str("<sheetPr>");
-        if let Some(c) = &sheet.tab_color {
-            let _ = write!(s, "<tabColor {}/>", color_attrs(c));
+    let code_name = sheet.code_name.as_deref().filter(|c| !c.is_empty());
+    if code_name.is_some() || sheet.tab_color.is_some() || fit {
+        s.push_str("<sheetPr");
+        if let Some(cn) = code_name {
+            let _ = write!(s, " codeName=\"{}\"", esc_attr(cn));
         }
-        if fit {
-            s.push_str("<pageSetUpPr fitToPage=\"1\"/>");
+        if sheet.tab_color.is_some() || fit {
+            s.push('>');
+            if let Some(c) = &sheet.tab_color {
+                let _ = write!(s, "<tabColor {}/>", color_attrs(c));
+            }
+            if fit {
+                s.push_str("<pageSetUpPr fitToPage=\"1\"/>");
+            }
+            s.push_str("</sheetPr>");
+        } else {
+            s.push_str("/>");
         }
-        s.push_str("</sheetPr>");
     }
     let mut used = sheet.cells.used_range();
     for c in extra.keys().chain(overrides.keys()) {

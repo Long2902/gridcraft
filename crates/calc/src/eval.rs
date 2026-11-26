@@ -301,78 +301,10 @@ impl<'h> Evaluator<'h> {
     }
 
     fn structured(&mut self, s: &StructRef) -> Ev {
-        let wb = self.host.workbook();
-        let found = if s.table.is_empty() {
-            wb.sheet(self.sheet).and_then(|sh| sh.tables.iter().position(|t| t.range.contains(self.at)).map(|ti| (self.sheet, ti)))
-        } else {
-            wb.table(&s.table)
-        };
-        let Some((si, ti)) = found else { return err(CellError::Ref) };
-        let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)) else { return err(CellError::Ref) };
-        let mut r0 = t.range.start.row;
-        let mut r1 = t.range.end.row;
-        let data = t.data_range();
-        let items = &s.specifiers;
-        if items.is_empty() || items == &[StructItem::Data] {
-            match data {
-                Some(d) => {
-                    r0 = d.start.row;
-                    r1 = d.end.row;
-                }
-                None => return err(CellError::Ref),
-            }
-        } else if items.contains(&StructItem::ThisRow) {
-            if self.at.row < t.range.start.row || self.at.row > t.range.end.row {
-                return err(CellError::Value);
-            }
-            r0 = self.at.row;
-            r1 = self.at.row;
-        } else if !items.contains(&StructItem::All) {
-            let has = |i: StructItem| items.contains(&i);
-            let hdr = t.header_row.then_some(t.range.start.row);
-            let tot = t.totals_row.then_some(t.range.end.row);
-            let mut lo = u32::MAX;
-            let mut hi = 0;
-            let mut add = |a: u32, b: u32| {
-                lo = lo.min(a);
-                hi = hi.max(b);
-            };
-            if has(StructItem::Headers) {
-                match hdr {
-                    Some(h) => add(h, h),
-                    None => return err(CellError::Ref),
-                }
-            }
-            if has(StructItem::Data)
-                && let Some(d) = data
-            {
-                add(d.start.row, d.end.row);
-            }
-            if has(StructItem::Totals) {
-                match tot {
-                    Some(h) => add(h, h),
-                    None => return err(CellError::Ref),
-                }
-            }
-            if lo > hi {
-                return err(CellError::Ref);
-            }
-            r0 = lo;
-            r1 = hi;
+        match resolve_structured(self.host.workbook(), self.sheet, Some(self.at), s) {
+            Ok(area) => Ev::R(vec![area]),
+            Err(e) => err(e),
         }
-        let (mut c0, mut c1) = (t.range.start.col, t.range.end.col);
-        if let Some(a) = &s.col_start {
-            let Some(i) = t.column_index(a) else { return err(CellError::Ref) };
-            c0 = t.range.start.col + i as u32;
-            c1 = c0;
-            if let Some(b) = &s.col_end {
-                let Some(j) = t.column_index(b) else { return err(CellError::Ref) };
-                let cj = t.range.start.col + j as u32;
-                c0 = c0.min(cj);
-                c1 = c1.max(cj);
-            }
-        }
-        Ev::R(vec![Area { sheet: si, range: RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)) }])
     }
 
     fn unary(&mut self, op: UnOp, x: &Expr) -> Ev {
@@ -1731,9 +1663,93 @@ pub fn resized_sum_range(sum: RangeRef, height: u32, width: u32) -> RangeRef {
     RangeRef::new(sum.start, CellRef::new(row, col))
 }
 
+/// Resolves a structured table reference (`Table1[Col]`, `Table1[[#This Row],[Col]]`, `[@Col]`)
+/// statically when the table, row specifier and columns exist.
+pub(crate) fn resolve_structured(wb: &Workbook, sheet: usize, at: Option<CellRef>, s: &StructRef) -> Result<Area, CellError> {
+    let found = if s.table.is_empty() {
+        let at_cell = at.ok_or(CellError::Ref)?;
+        wb.sheet(sheet).and_then(|sh| sh.tables.iter().position(|t| t.range.contains(at_cell)).map(|ti| (sheet, ti)))
+    } else {
+        wb.table(&s.table)
+    };
+    let Some((si, ti)) = found else { return Err(CellError::Ref) };
+    let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)) else { return Err(CellError::Ref) };
+    let mut r0 = t.range.start.row;
+    let mut r1 = t.range.end.row;
+    let data = t.data_range();
+    let items = &s.specifiers;
+    if items.is_empty() || items == &[StructItem::Data] {
+        match data {
+            Some(d) => {
+                r0 = d.start.row;
+                r1 = d.end.row;
+            }
+            None => return Err(CellError::Ref),
+        }
+    } else if items.contains(&StructItem::ThisRow) {
+        let at_cell = at.ok_or(CellError::Value)?;
+        if at_cell.row < t.range.start.row || at_cell.row > t.range.end.row {
+            return Err(CellError::Value);
+        }
+        r0 = at_cell.row;
+        r1 = at_cell.row;
+    } else if !items.contains(&StructItem::All) {
+        let has = |i: StructItem| items.contains(&i);
+        let hdr = t.header_row.then_some(t.range.start.row);
+        let tot = t.totals_row.then_some(t.range.end.row);
+        let mut lo = u32::MAX;
+        let mut hi = 0;
+        let mut add = |a: u32, b: u32| {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        };
+        if has(StructItem::Headers) {
+            match hdr {
+                Some(h) => add(h, h),
+                None => return Err(CellError::Ref),
+            }
+        }
+        if has(StructItem::Data)
+            && let Some(d) = data
+        {
+            add(d.start.row, d.end.row);
+        }
+        if has(StructItem::Totals) {
+            match tot {
+                Some(h) => add(h, h),
+                None => return Err(CellError::Ref),
+            }
+        }
+        if lo > hi {
+            return Err(CellError::Ref);
+        }
+        r0 = lo;
+        r1 = hi;
+    }
+    let (mut c0, mut c1) = (t.range.start.col, t.range.end.col);
+    if let Some(a) = &s.col_start {
+        let Some(i) = t.column_index(a) else { return Err(CellError::Ref) };
+        c0 = t.range.start.col + i as u32;
+        c1 = c0;
+        if let Some(b) = &s.col_end {
+            let Some(j) = t.column_index(b) else { return Err(CellError::Ref) };
+            let cj = t.range.start.col + j as u32;
+            c0 = c0.min(cj);
+            c1 = c1.max(cj);
+        }
+    }
+    Ok(Area { sheet: si, range: RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1)) })
+}
+
 /// Collects the static references of an expression with their sheets resolved; `dynamic` is
-/// set when the formula uses INDIRECT/OFFSET/names/tables whose targets can change.
+/// set when the formula uses INDIRECT/OFFSET/names or unresolvable structured references.
 pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
+    precedents_at(wb, sheet, None, e)
+}
+
+/// Like [`precedents`], with the formula cell's own position `at` so `[#This Row]` / `@` and
+/// unqualified table references resolve into concrete [`Area`]s instead of marking the cell dynamic.
+pub fn precedents_at(wb: &Workbook, sheet: usize, at: Option<CellRef>, e: &Expr) -> (Vec<Area>, bool) {
     let mut out = Vec::new();
     let mut dynamic = false;
     let push = |out: &mut Vec<Area>, r: &Reference, range: RangeRef| match &r.sheet {
@@ -1753,6 +1769,10 @@ pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
     };
     e.walk(&mut |x| match x {
         Expr::Ref(r) => push(&mut out, r, r.range()),
+        Expr::Struct(s) => match resolve_structured(wb, sheet, at, s) {
+            Ok(area) => out.push(area),
+            Err(_) => dynamic = true,
+        },
         // The cells SUMIF/AVERAGEIF really read from the sum range (see `resized_sum_range`); when
         // the criteria range's size isn't known statically, recalculate the formula every time.
         Expr::Call(n, args) if resizes_sum_range(n, args.len()) => match (args.first(), args.get(2)) {
@@ -1768,13 +1788,13 @@ pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
         {
             dynamic = true
         }
-        Expr::Name(_) | Expr::Struct(_) => dynamic = true,
+        Expr::Name(_) => dynamic = true,
         Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => dynamic = true,
         // A range ending in a function's result (`A1:INDEX(B1:B9,n)`) covers the cells between
         // the references inside it, not only those references.
         Expr::Binary(BinOp::Range, a, b) if !matches!((&**a, &**b), (Expr::Ref(_), Expr::Ref(_))) => {
-            let mut inner = precedents(wb, sheet, a).0;
-            inner.extend(precedents(wb, sheet, b).0);
+            let mut inner = precedents_at(wb, sheet, at, a).0;
+            inner.extend(precedents_at(wb, sheet, at, b).0);
             let mut boxes: Vec<Area> = Vec::new();
             for area in inner {
                 match boxes.iter_mut().find(|x| x.sheet == area.sheet) {
@@ -1787,6 +1807,80 @@ pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
         _ => {}
     });
     (out, dynamic)
+}
+
+/// Whether `e` calls `SUBTOTAL` or `AGGREGATE` directly or through a `DefinedName`.
+pub fn depends_on_visibility(wb: &Workbook, e: &Expr) -> bool {
+    depends_on_visibility_inner(wb, None, e, &mut Vec::new())
+}
+
+pub(crate) fn depends_on_visibility_on(wb: &Workbook, sheet: usize, e: &Expr) -> bool {
+    depends_on_visibility_inner(wb, Some(sheet), e, &mut Vec::new())
+}
+
+fn depends_on_visibility_inner(wb: &Workbook, sheet: Option<usize>, e: &Expr, visited: &mut Vec<(Option<usize>, String)>) -> bool {
+    if visited.len() > 32 {
+        return false;
+    }
+    let mut hit = false;
+    e.walk(&mut |x| {
+        if hit {
+            return;
+        }
+        match x {
+            Expr::Call(n, _) if n.eq_ignore_ascii_case("SUBTOTAL") || n.eq_ignore_ascii_case("AGGREGATE") => {
+                hit = true;
+            }
+            Expr::Call(n, _) if !is_known_function(n) && check_defined_name_visibility(wb, sheet, n, visited) => {
+                hit = true;
+            }
+            Expr::Name(n) if check_defined_name_visibility(wb, sheet, n, visited) => {
+                hit = true;
+            }
+            _ => {}
+        }
+    });
+    hit
+}
+
+fn check_defined_name_visibility(wb: &Workbook, sheet: Option<usize>, raw: &str, visited: &mut Vec<(Option<usize>, String)>) -> bool {
+    let (scope_sheet, bare) = match raw.split_once('!') {
+        Some((s, b)) => match wb.sheet_index(s.trim_matches('\'')) {
+            Some(i) => (Some(i), b),
+            None => return false,
+        },
+        None => (sheet, raw),
+    };
+    let lower = bare.to_ascii_lowercase();
+    if let Some(si) = scope_sheet {
+        if let Some(def) = wb.name(bare, si) {
+            let key = (def.scope, lower);
+            if !visited.contains(&key) {
+                visited.push(key);
+                let found = gridcraft_formula::parse(&def.formula)
+                    .map(|expr| depends_on_visibility_inner(wb, def.scope.or(Some(si)), &expr, visited))
+                    .unwrap_or(false);
+                visited.pop();
+                return found;
+            }
+        }
+        return false;
+    }
+    for def in wb.names.iter().filter(|d| d.name.eq_ignore_ascii_case(bare)) {
+        let key = (def.scope, lower.clone());
+        if visited.contains(&key) {
+            continue;
+        }
+        visited.push(key);
+        let found = gridcraft_formula::parse(&def.formula)
+            .map(|expr| depends_on_visibility_inner(wb, def.scope, &expr, visited))
+            .unwrap_or(false);
+        visited.pop();
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_special(n: &str) -> bool {

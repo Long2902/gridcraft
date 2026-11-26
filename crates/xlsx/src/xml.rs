@@ -168,9 +168,10 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
     let mut buf = Vec::new();
     // Attach a finished element to its parent (or emit it / make it the root).
     fn finish(stack: &mut [El], root: &mut Option<El>, el: El, split: &[&str], cb: &mut dyn FnMut(El) -> Result<(), IoError>) -> Result<(), IoError> {
+        let depth = stack.len();
         match stack.last_mut() {
             Some(parent) => {
-                if split.contains(&el.name.as_str()) {
+                if split.contains(&el.name.as_str()) && (depth == 1 || parent.name == "sheetData") {
                     cb(el)?;
                 } else {
                     parent.children.push(el);

@@ -97,12 +97,17 @@ fn directory_names(b: &[u8]) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// Directory entry type of a storage object ([MS-CFB] 2.6.1).
+const STORAGE_OBJECT: u8 = 1;
 /// Directory entry type of a stream object ([MS-CFB] 2.6.1).
 const STREAM_OBJECT: u8 = 2;
 /// "No entry" in the directory tree (NOSTREAM).
 const NO_STREAM: u32 = 0xFFFF_FFFF;
 /// Streams larger than this are refused (the format allows more, a workbook never needs it).
 const MAX_STREAM: u64 = 1 << 30;
+
+/// Alias for [`Compound`] used by the VBA project reader.
+pub(crate) type Cfb<'a> = Compound<'a>;
 
 /// One directory entry ([MS-CFB] 2.6).
 struct DirEntry {
@@ -303,19 +308,23 @@ impl<'a> Compound<'a> {
         matches!(self.root_entry(name), Ok(Some(_)))
     }
 
-    /// The contents of the stream called `name` (case-insensitive) directly under the root
-    /// storage, or `None` when there is no such stream.
-    pub(crate) fn root_stream(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        let Some(root) = self.entries.first() else { return Ok(None) };
-        let found = self.root_entry(name)?;
-        let Some(e) = found else { return Ok(None) };
+    fn read_entry_stream(&self, e: &DirEntry, mini_container: &mut Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+        let Some(root) = self.entries.first() else {
+            return Err("damaged compound file: missing root entry".into());
+        };
         if e.size > MAX_STREAM {
             return Err("the workbook stream is larger than 1 GiB".into());
         }
         let size = usize::try_from(e.size).map_err(|_| "stream too large".to_string())?;
         let mut data = if e.size < self.mini_cutoff {
-            let container = self.read_chain(root.start, root.size)?;
-            self.read_mini_chain(&container, e.start, size)?
+            let container = match mini_container {
+                Some(c) => c.as_slice(),
+                None => {
+                    let c = self.read_chain(root.start, root.size)?;
+                    mini_container.insert(c).as_slice()
+                }
+            };
+            self.read_mini_chain(container, e.start, size)?
         } else {
             self.read_chain(e.start, e.size)?
         };
@@ -323,7 +332,76 @@ impl<'a> Compound<'a> {
             return Err("damaged compound file: a stream is shorter than its declared size (the file may be truncated)".into());
         }
         data.truncate(size);
-        Ok(Some(data))
+        Ok(data)
+    }
+
+    /// The contents of the stream called `name` (case-insensitive) directly under the root
+    /// storage, or `None` when there is no such stream.
+    pub(crate) fn root_stream(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let found = self.root_entry(name)?;
+        let Some(e) = found else { return Ok(None) };
+        let mut mini = None;
+        self.read_entry_stream(e, &mut mini).map(Some)
+    }
+
+    /// Reads all streams `(name, bytes)` directly inside `storage_name` (e.g. `"VBA"`), walking
+    /// the child red-black sibling tree (`left`/`right`) with a visited-set loop guard.
+    pub(crate) fn storage_streams(&self, storage_name: &str) -> Result<Vec<(String, Vec<u8>)>, crate::IoError> {
+        let Some(root) = self.entries.first() else {
+            return Ok(Vec::new());
+        };
+        let mut child_root = root.child;
+        for seg in storage_name.split('/').filter(|s| !s.is_empty()) {
+            let mut visited = vec![false; self.entries.len()];
+            let mut stack = vec![child_root];
+            let mut found = None;
+            while let Some(i) = stack.pop() {
+                if i == NO_STREAM {
+                    continue;
+                }
+                match visited.get_mut(i as usize) {
+                    Some(v) if !*v => *v = true,
+                    Some(_) => return Err(crate::IoError::Format("damaged compound file: directory tree loops".into())),
+                    None => return Err(crate::IoError::Format("damaged compound file: directory entry out of range".into())),
+                }
+                let Some(e) = self.entries.get(i as usize) else { continue };
+                if e.kind == STORAGE_OBJECT && e.name.eq_ignore_ascii_case(seg) {
+                    found = Some(e.child);
+                    break;
+                }
+                stack.push(e.right);
+                stack.push(e.left);
+            }
+            match found {
+                Some(c) => child_root = c,
+                None => return Ok(Vec::new()),
+            }
+        }
+        let mut visited = vec![false; self.entries.len()];
+        let mut stack = vec![child_root];
+        let mut mini = None;
+        let mut out = Vec::new();
+        while let Some(i) = stack.pop() {
+            if i == NO_STREAM {
+                continue;
+            }
+            match visited.get_mut(i as usize) {
+                Some(v) if !*v => *v = true,
+                Some(_) => return Err(crate::IoError::Format("damaged compound file: directory tree loops".into())),
+                None => return Err(crate::IoError::Format("damaged compound file: directory entry out of range".into())),
+            }
+            let Some(e) = self.entries.get(i as usize) else { continue };
+            stack.push(e.right);
+            if e.kind == STREAM_OBJECT {
+                let data = self.read_entry_stream(e, &mut mini).map_err(crate::IoError::Format)?;
+                out.push((e.name.clone(), data));
+            }
+            stack.push(e.left);
+        }
+        Ok(out)
     }
 }
 

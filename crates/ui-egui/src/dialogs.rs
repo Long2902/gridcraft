@@ -1483,8 +1483,12 @@ fn about(ui: &mut egui::Ui, d: &mut Dialog) {
     });
     ui.separator();
     match d.tab.as_str() {
-        "Contributors" => { egui::ScrollArea::horizontal().id_salt("craft-about-grid-contrib").show(ui, |ui| crate::credits::contributors_ui(ui)); },
-        "Models" => { egui::ScrollArea::horizontal().id_salt("craft-about-grid-models").show(ui, |ui| crate::credits::models_ui(ui)); },
+        "Contributors" => {
+            egui::ScrollArea::horizontal().id_salt("craft-about-grid-contrib").show(ui, crate::credits::contributors_ui);
+        }
+        "Models" => {
+            egui::ScrollArea::horizontal().id_salt("craft-about-grid-models").show(ui, crate::credits::models_ui);
+        }
         _ => {
             ui.heading("DuyLong Excel");
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));

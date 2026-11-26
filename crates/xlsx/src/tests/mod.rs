@@ -17,6 +17,7 @@ mod shape_text_rtl;
 mod sheet_names;
 mod smooth_roundtrip;
 mod trendline_roundtrip;
+mod vba_controls;
 mod xls_tests;
 mod xlsb_tests;
 
