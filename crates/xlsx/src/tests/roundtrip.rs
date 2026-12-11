@@ -393,6 +393,7 @@ fn sample() -> Workbook {
         source: None,
         by_rows: false,
         pivot: None,
+        bin_width: None,
     };
     for kind in [
         ChartKind::ColumnClustered,

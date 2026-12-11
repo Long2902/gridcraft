@@ -33,6 +33,7 @@ pub mod selection_glide;
 pub mod tabs;
 pub mod text_box;
 pub mod theme;
+pub mod updater;
 pub mod widgets;
 
 use std::collections::HashMap;
@@ -77,6 +78,13 @@ pub struct UiState {
     /// [`INTERFACE_SCALE_MIN`]..=[`INTERFACE_SCALE_MAX`]; a malformed saved value reads as 100.
     #[serde(deserialize_with = "lenient_interface_scale")]
     pub interface_scale: u16,
+    /// Automatically check for updates on startup (desktop only).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub const INTERFACE_SCALE_MIN: u16 = 75;
@@ -108,6 +116,7 @@ impl Default for UiState {
             keytip_invoke: None,
             language: i18n::Language::En,
             interface_scale: 100,
+            auto_check_updates: true,
         }
     }
 }
@@ -197,6 +206,8 @@ pub struct Services {
     /// Web: hand PDF bytes to the browser's print flow directly (no download,
     /// no intermediate file) — opens the system print dialog on that PDF.
     pub print: Option<Box<dyn Fn(&[u8])>>,
+    /// Desktop: GitHub Releases auto-updater hooks (absent on web/default test harnesses).
+    pub updater: Option<updater::UpdaterService>,
 }
 
 /// Shared queue of files read asynchronously (browser file picker, drag and drop).
@@ -249,6 +260,7 @@ pub struct SheetApp {
     pub services: Services,
     pub printing: printing::State,
     print_feedback_seen: Option<printing::Feedback>,
+    pub update_ui: updater::UpdateUi,
     /// Synthetic input from agents, one batch per frame (drags need several frames).
     pub synthetic: std::collections::VecDeque<Vec<egui::Event>>,
     pub control_rx: Option<std::sync::mpsc::Receiver<ControlRequest>>,
@@ -307,6 +319,7 @@ impl SheetApp {
             services,
             printing: Default::default(),
             print_feedback_seen: None,
+            update_ui: updater::UpdateUi::default(),
             synthetic: Default::default(),
             control_rx: None,
             grid: grid::GridState {
@@ -1101,6 +1114,7 @@ impl SheetApp {
             ctx.request_repaint();
         }
         control::poll(self, ctx);
+        self.update_ui.poll(ctx, self.services.updater.as_ref());
         // Files read asynchronously (web file picker, dropped files).
         let arrived: Vec<(String, Vec<u8>)> = self
             .services
@@ -1164,6 +1178,7 @@ impl SheetApp {
             backstage::show(self, ui);
         } else {
             ribbon::show(self, ui);
+            updater::banner(self, ui);
             widgets::notice_bar(self, ui);
             if self.session.prefs.formula_bar {
                 formula_bar::show(self, ui);

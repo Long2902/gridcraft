@@ -125,8 +125,20 @@ fn workbook() -> Workbook {
         source: "SalesTbl".into(),
         anchor: at("K4"),
         rows: vec![
-            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, sort: PivotSort::None, collapsed_items: vec!["2024".into()] },
-            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, sort: PivotSort::Asc, collapsed_items: vec![] },
+            PivotField {
+                source_col: "Date".into(),
+                date_group: PivotDateGroup::Years,
+                num_group: None,
+                sort: PivotSort::None,
+                collapsed_items: vec!["2024".into()],
+            },
+            PivotField {
+                source_col: "Date".into(),
+                date_group: PivotDateGroup::Months,
+                num_group: None,
+                sort: PivotSort::Asc,
+                collapsed_items: vec![],
+            },
         ],
         columns: vec![PivotField { sort: PivotSort::Desc, ..field("Product") }],
         values: vec![
@@ -482,7 +494,7 @@ fn with_pivot(table: &str, cache: Option<&str>) -> Vec<u8> {
     minimal("<sheetData/>", &extra, "", "")
 }
 
-const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr startNum="0" endNum="10" groupInterval="5"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
+const GOOD_CACHE: &str = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:B3"/></cacheSource><cacheFields count="2"><cacheField name="K"><sharedItems><s v="x"/><n v="2"/><m/><b v="1"/><d v="2024-01-01T00:00:00"/></sharedItems></cacheField><cacheField name="V"><sharedItems/><fieldGroup base="0"><rangePr groupBy="seconds"/><groupItems><s v="0-4"/></groupItems></fieldGroup></cacheField></cacheFields></pivotCacheDefinition>"#;
 
 #[test]
 fn hostile_pivot_parts_warn_not_panic() {
@@ -673,4 +685,72 @@ fn data_on_rows_with_one_value_field_reads_without_warning() {
     assert_eq!(pt.values_position, None);
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert!(back.sheet(0).unwrap().pivots[0].values_on_rows);
+}
+
+#[test]
+fn numeric_range_grouping_round_trips_with_zero_warnings() {
+    let mut wb = Workbook::new();
+    let data = wb.sheet_mut(0).unwrap();
+    data.name = "People".into();
+    data.cells.set(at("A1"), Cell::value(Value::text("Name")));
+    data.cells.set(at("B1"), Cell::value(Value::text("Age")));
+    data.cells.set(at("C1"), Cell::value(Value::text("Salary")));
+    for (r, (name, age, sal)) in
+        [("An", 20.0, 500.0), ("Binh", 25.0, 900.0), ("Chi", 45.0, 1200.0), ("Dung", 60.0, 1500.0), ("Em", 65.0, 700.0)].iter().enumerate()
+    {
+        let r = r as u32 + 1;
+        data.cells.set(CellRef::new(r, 0), Cell::value(Value::text(*name)));
+        data.cells.set(CellRef::new(r, 1), Cell::value(Value::number(*age)));
+        data.cells.set(CellRef::new(r, 2), Cell::value(Value::number(*sal)));
+    }
+    let ng = PivotNumGroup { start: 25.0, end: 60.0, step: 35.0 };
+    let mut report = Sheet::new("Report");
+    report.pivots.push(PivotTable {
+        id: 1,
+        name: "AgeGroups".into(),
+        source: "People!$A$1:$C$6".into(),
+        anchor: at("A3"),
+        rows: vec![PivotField {
+            source_col: "Age".into(),
+            date_group: PivotDateGroup::None,
+            num_group: Some(ng),
+            sort: PivotSort::Asc,
+            collapsed_items: vec![],
+        }],
+        values: vec![PivotValue { source_col: "Salary".into(), func: PivotFunc::Sum, name: "Sum of Salary".into(), ..PivotValue::default() }],
+        filters: vec![PivotFilter { source_col: "Age".into(), selected: Some(vec!["<25".into(), "25-60".into()]) }],
+        last_range: Some(rr("A3:B7")),
+        ..PivotTable::default()
+    });
+    wb.sheets.push(Arc::new(report));
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cache = String::from_utf8(parts.get("xl/pivotCache/pivotCacheDefinition1.xml").unwrap().clone()).unwrap();
+    let recs = String::from_utf8(parts.get("xl/pivotCache/pivotCacheRecords1.xml").unwrap().clone()).unwrap();
+    let table = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
+
+    // Numeric grouping must NOT emit date flags, <d/> records, or numFmtId="14".
+    assert!(cache.contains(r#"<cacheField name="Age" numFmtId="0">"#), "{cache}");
+    assert!(!cache.contains("containsDate=\"1\""), "{cache}");
+    assert!(cache.contains("containsNumber=\"1\""), "{cache}");
+    assert!(cache.contains(r#"<rangePr autoStart="0" autoEnd="0" startNum="25" endNum="60" groupInterval="35"/>"#), "{cache}");
+    assert!(cache.contains(r#"<s v="&lt;25"/><s v="25-60"/><s v="&gt;60"/>"#), "{cache}");
+    assert!(!recs.contains("<d v="), "{recs}");
+    assert!(recs.contains("<n v=\"20\"/>") && recs.contains("<n v=\"60\"/>"), "{recs}");
+    assert!(!table.contains("numFmtId=\"14\""), "{table}");
+
+    let (back, rep) = read_xlsx(&bytes).unwrap();
+    assert!(rep.warnings.is_empty(), "expected 0 warnings, got: {:?}", rep.warnings);
+    let pt = &back.sheet(1).unwrap().pivots[0];
+    assert_eq!(pt.rows.len(), 1);
+    assert_eq!(pt.rows[0].date_group, PivotDateGroup::None);
+    assert_eq!(pt.rows[0].num_group, Some(ng));
+    assert_eq!(pt.filters.len(), 1);
+    assert_eq!(pt.filters[0].selected, Some(vec!["<25".into(), "25-60".into()]));
+
+    // Second round-trip is identical.
+    let (again, rep2) = read_xlsx(&write_xlsx(&back).unwrap()).unwrap();
+    assert!(rep2.warnings.is_empty(), "{:?}", rep2.warnings);
+    assert_eq!(again.sheet(1).unwrap().pivots, back.sheet(1).unwrap().pivots);
 }

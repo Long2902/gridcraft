@@ -9,7 +9,7 @@
 //!
 //! Reading: the cache's source and field names plus the table's areas, functions, show-values-as,
 //! layout flags, grand totals and style become a model [`PivotTable`]. Anything we don't model
-//! (OLAP sources, calculated fields, numeric grouping…) becomes a warning.
+//! (OLAP sources, discrete groupings…) becomes a warning.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -18,7 +18,8 @@ use gridcraft_core::date::datetime_from_serial;
 use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
-    PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotShowAs, PivotSort, PivotTable, PivotValue, Workbook,
+    PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotNumGroup, PivotShowAs, PivotSort, PivotTable, PivotValue,
+    Workbook,
 };
 
 use crate::IoError;
@@ -218,9 +219,16 @@ impl Stats {
     }
 }
 
-/// Date grouping of a cache field.
+/// Kind of cache field grouping (date vs numeric range).
+#[derive(Clone, Copy, PartialEq)]
+enum GroupKind {
+    Date(PivotDateGroup),
+    Num(PivotNumGroup),
+}
+
+/// Date or numeric range grouping of a cache field.
 struct Group {
-    by: PivotDateGroup,
+    kind: GroupKind,
     /// The database field the grouping applies to.
     base: usize,
     /// The next (coarser) grouping field of the same base.
@@ -470,24 +478,24 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
         }
     }
 
-    // Which fields are on an axis, and how dates are grouped: per base column, the base field
-    // takes the finest grouping and coarser ones become extra (non-database) fields chained
-    // through `par`, as Excel lays them out.
+    // Which fields are on an axis, and how dates or numbers are grouped: per base column, the base
+    // field takes the finest date grouping and coarser ones become extra (non-database) fields
+    // chained through `par`, as Excel lays them out. Numeric range groupings attach to their base
+    // field directly (or an extra field if the base is already grouped differently).
     let axis: Vec<&PivotField> = pt.rows.iter().chain(pt.columns.iter()).collect();
-    let groupable = |f: &CField| {
+    let num_groupable = |f: &CField| {
         let s = &f.stats;
-        s.number
-            && !s.text
-            && !s.boolean
-            && !s.error
-            && datetime_from_serial(wb.date_system, s.min).is_some()
-            && datetime_from_serial(wb.date_system, s.max).is_some()
+        s.number && !s.text && !s.boolean && !s.error
+    };
+    let date_groupable = |f: &CField| {
+        let s = &f.stats;
+        num_groupable(f) && datetime_from_serial(wb.date_system, s.min).is_some() && datetime_from_serial(wb.date_system, s.max).is_some()
     };
     // (base column field, groupings fine → coarse)
     let mut groupings: Vec<(usize, Vec<PivotDateGroup>)> = Vec::new();
     for pf in &axis {
         let Some(b) = find(&fields, &pf.source_col) else { continue };
-        if pf.date_group == PivotDateGroup::None || !fields.get(b).is_some_and(groupable) {
+        if pf.num_group.is_some_and(|ng| ng.is_valid()) || pf.date_group == PivotDateGroup::None || !fields.get(b).is_some_and(date_groupable) {
             continue;
         }
         match groupings.iter_mut().find(|(x, _)| *x == b) {
@@ -510,7 +518,14 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
         list.sort_by_key(fineness);
         let (min, max) = fields.get(*b).map(|f| (f.stats.min, f.stats.max)).unwrap_or((0.0, 0.0));
         let (start, end) = (min.floor(), max.floor() + 1.0);
-        let make = |by: PivotDateGroup| Group { by, base: *b, par: None, start, end, items: group_items(wb.date_system, by, start, end) };
+        let make = |by: PivotDateGroup| Group {
+            kind: GroupKind::Date(by),
+            base: *b,
+            par: None,
+            start,
+            end,
+            items: group_items(wb.date_system, by, start, end),
+        };
         let mut prev = *b;
         for (k, by) in list.iter().enumerate() {
             if k == 0 {
@@ -543,16 +558,57 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
             prev = new;
         }
     }
+    // Numeric range groupings.
+    for pf in &axis {
+        let Some(ng) = pf.num_group.filter(PivotNumGroup::is_valid) else { continue };
+        let Some(b) = find(&fields, &pf.source_col) else { continue };
+        if !fields.get(b).is_some_and(num_groupable) {
+            continue;
+        }
+        if fields.iter().any(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.kind == GroupKind::Num(ng))) {
+            continue;
+        }
+        let g = Group { kind: GroupKind::Num(ng), base: b, par: None, start: ng.start, end: ng.end, items: ng.group_items() };
+        if fields.get(b).is_some_and(|f| f.group.is_none()) {
+            if let Some(f) = fields.get_mut(b) {
+                f.group = Some(g);
+            }
+        } else {
+            let base_name = fields.get(b).map(|f| f.name.clone()).unwrap_or_else(|| "Group".into());
+            let mut n = format!("{base_name}2");
+            let mut i = 3;
+            while fields.iter().any(|f| same(&f.name, &n)) {
+                n = format!("{base_name}{i}");
+                i += 1;
+            }
+            fields.push(CField {
+                name: n,
+                col: None,
+                stats: Stats::default(),
+                items: vec![],
+                index: HashMap::new(),
+                itemized: false,
+                group: Some(g),
+                formula: None,
+            });
+        }
+    }
     let mut axis_map: Vec<Option<usize>> = Vec::with_capacity(axis.len());
     for pf in &axis {
         let Some(b) = find(&fields, &pf.source_col) else {
             axis_map.push(None);
             continue;
         };
-        let grouped = fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.by == pf.date_group));
+        let grouped = if let Some(ng) = pf.num_group.filter(PivotNumGroup::is_valid) {
+            fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.kind == GroupKind::Num(ng)))
+        } else if pf.date_group != PivotDateGroup::None {
+            fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.kind == GroupKind::Date(pf.date_group)))
+        } else {
+            None
+        };
         match grouped {
-            Some(i) if pf.date_group != PivotDateGroup::None => axis_map.push(Some(i)),
-            _ => {
+            Some(i) => axis_map.push(Some(i)),
+            None => {
                 if let Some(f) = fields.get_mut(b)
                     && f.group.is_none()
                 {
@@ -608,7 +664,8 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Option<Cac
                         None => s.push_str(&item_xml(&v, wb.date_system, false)),
                     }
                 } else {
-                    s.push_str(&item_xml(&v, wb.date_system, f.group.is_some()));
+                    let is_date = f.group.as_ref().is_some_and(|g| matches!(g.kind, GroupKind::Date(_)));
+                    s.push_str(&item_xml(&v, wb.date_system, is_date));
                 }
             }
             s.push_str("</r>");
@@ -692,7 +749,8 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem) -> String {
     let _ = write!(s, "<cacheSource type=\"worksheet\">{}</cacheSource>", c.source_xml);
     let _ = write!(s, "<cacheFields count=\"{}\">", c.fields.len());
     for f in &c.fields {
-        let fmt = if f.group.is_some() { 14 } else { 0 };
+        let is_date_group = f.group.as_ref().is_some_and(|g| matches!(g.kind, GroupKind::Date(_)));
+        let fmt = if is_date_group { 14 } else { 0 };
         let _ = write!(s, "<cacheField name=\"{}\" numFmtId=\"{fmt}\"", esc_attr(&f.name));
         if let Some(formula) = &f.formula {
             let _ = write!(s, " formula=\"{}\"", esc_attr(formula));
@@ -704,7 +762,7 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem) -> String {
         let st = &f.stats;
         if f.col.is_some() {
             s.push_str("<sharedItems");
-            if let Some(g) = &f.group {
+            if is_date_group {
                 s.push_str(" containsSemiMixedTypes=\"0\" containsNonDate=\"0\" containsDate=\"1\" containsString=\"0\"");
                 if st.blank {
                     s.push_str(" containsBlank=\"1\"");
@@ -712,7 +770,6 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem) -> String {
                 if let (Some(a), Some(b)) = (iso(sys, st.min), iso(sys, st.max)) {
                     let _ = write!(s, " minDate=\"{a}\" maxDate=\"{b}\"");
                 }
-                let _ = g;
             } else {
                 if !st.strings() && !st.blank {
                     s.push_str(" containsSemiMixedTypes=\"0\"");
@@ -753,11 +810,25 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem) -> String {
                 let _ = write!(s, " par=\"{p}\"");
             }
             let _ = write!(s, " base=\"{}\">", g.base);
-            let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(g.by));
-            if let (Some(a), Some(b)) = (iso(sys, g.start), iso(sys, g.end)) {
-                let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
+            match g.kind {
+                GroupKind::Date(by) => {
+                    let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(by));
+                    if let (Some(a), Some(b)) = (iso(sys, g.start), iso(sys, g.end)) {
+                        let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
+                    }
+                    s.push_str("/>");
+                }
+                GroupKind::Num(ng) => {
+                    let _ = write!(
+                        s,
+                        "<rangePr autoStart=\"0\" autoEnd=\"0\" startNum=\"{}\" endNum=\"{}\" groupInterval=\"{}\"/>",
+                        crate::xml::num(ng.start),
+                        crate::xml::num(ng.end),
+                        crate::xml::num(ng.step)
+                    );
+                }
             }
-            let _ = write!(s, "/><groupItems count=\"{}\">", g.items.len());
+            let _ = write!(s, "<groupItems count=\"{}\">", g.items.len());
             for it in &g.items {
                 let _ = write!(s, "<s v=\"{}\"/>", esc_attr(it));
             }
@@ -883,7 +954,7 @@ fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, fmt_id: &dyn
             PivotLayout::Outline => s.push_str(" compact=\"0\""),
             PivotLayout::Tabular => s.push_str(" compact=\"0\" outline=\"0\""),
         }
-        if f.group.is_some() {
+        if f.group.as_ref().is_some_and(|g| matches!(g.kind, GroupKind::Date(_))) {
             s.push_str(" numFmtId=\"14\"");
         }
         let filter = hidden.get(&i).copied();
@@ -1032,6 +1103,14 @@ fn axis_fields_xml(s: &mut String, tag: &str, idx: &[usize], values_at: Option<u
 
 // ================================================================ reading
 
+/// Parsed grouping on a cache field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GroupIn {
+    Date(PivotDateGroup),
+    Num(PivotNumGroup),
+    Unsupported,
+}
+
 /// A cache field as read.
 #[derive(Clone, Debug, Default)]
 struct FieldIn {
@@ -1039,8 +1118,8 @@ struct FieldIn {
     database: bool,
     /// Shared item captions.
     items: Vec<String>,
-    /// (base field, grouping, group item captions); grouping `None` = unsupported grouping.
-    group: Option<(Option<usize>, Option<PivotDateGroup>, Vec<String>)>,
+    /// (base field, grouping, group item captions).
+    group: Option<(Option<usize>, GroupIn, Vec<String>)>,
     /// A calculated field's formula.
     formula: Option<String>,
 }
@@ -1134,15 +1213,33 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str) -> Option<CacheIn>
             let items = f.child("sharedItems").map(|si| si.children.iter().map(|e| item_label_el(e, sys)).collect()).unwrap_or_default();
             let group = f.child("fieldGroup").map(|g| {
                 let base = g.attr_u32("base").map(|b| b as usize);
-                let by = match g.child("rangePr").map(|r| r.attr("groupBy").unwrap_or("range")) {
-                    Some("years") => Some(PivotDateGroup::Years),
-                    Some("quarters") => Some(PivotDateGroup::Quarters),
-                    Some("months") => Some(PivotDateGroup::Months),
-                    Some("days") => Some(PivotDateGroup::Days),
-                    _ => None,
+                let kind = match g.child("rangePr") {
+                    Some(r) => match r.attr("groupBy").unwrap_or("range") {
+                        "years" => GroupIn::Date(PivotDateGroup::Years),
+                        "quarters" => GroupIn::Date(PivotDateGroup::Quarters),
+                        "months" => GroupIn::Date(PivotDateGroup::Months),
+                        "days" => GroupIn::Date(PivotDateGroup::Days),
+                        "range" => {
+                            let start = r.attr_f64("startNum");
+                            let end = r.attr_f64("endNum");
+                            let step = match r.attr("groupInterval") {
+                                Some(_) => r.attr_f64("groupInterval"),
+                                None => Some(1.0),
+                            };
+                            match (start, end, step) {
+                                (Some(start), Some(end), Some(step)) => {
+                                    let ng = PivotNumGroup { start, end, step };
+                                    if ng.is_valid() { GroupIn::Num(ng) } else { GroupIn::Unsupported }
+                                }
+                                _ => GroupIn::Unsupported,
+                            }
+                        }
+                        _ => GroupIn::Unsupported,
+                    },
+                    None => GroupIn::Unsupported,
                 };
                 let gi = g.child("groupItems").map(|gi| gi.children.iter().map(|e| item_label_el(e, sys)).collect()).unwrap_or_default();
-                (base, by, gi)
+                (base, kind, gi)
             });
             fields.push(FieldIn {
                 name: f.attr("name").unwrap_or("").to_string(),
@@ -1203,30 +1300,31 @@ fn items_of(e: &El) -> Vec<&El> {
     e.child("items").map(|it| it.kids("item").filter(|i| i.attr("t").is_none_or(|t| t == "data")).collect()).unwrap_or_default()
 }
 
-/// (source column name, date grouping) of a cache field used on an axis.
-fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, PivotDateGroup)> {
+/// (source column name, date grouping, numeric grouping) of a cache field used on an axis.
+fn field_ref(cx: &mut Ctx<'_>, cache: &CacheIn, i: usize) -> Option<(String, PivotDateGroup, Option<PivotNumGroup>)> {
     let f = cache.fields.get(i)?;
     if f.formula.is_some() {
         cx.warn("calculated PivotTable fields are not supported");
         return None;
     }
     match &f.group {
-        Some((base, by, _)) => {
-            let by = match by {
-                Some(b) => *b,
-                None => {
+        Some((base, kind, _)) => {
+            let (dg, ng) = match kind {
+                GroupIn::Date(b) => (*b, None),
+                GroupIn::Num(ng) => (PivotDateGroup::None, Some(*ng)),
+                GroupIn::Unsupported => {
                     cx.warn(format!("PivotTable grouping of \"{}\" is not supported; the field is ungrouped", f.name));
-                    PivotDateGroup::None
+                    (PivotDateGroup::None, None)
                 }
             };
             let base_name = if f.database { f.name.clone() } else { base.and_then(|b| cache.fields.get(b))?.name.clone() };
-            Some((base_name, by))
+            Some((base_name, dg, ng))
         }
         None if !f.database => {
             cx.warn(format!("PivotTable field \"{}\" (grouped items) is not supported", f.name));
             None
         }
-        None => Some((f.name.clone(), PivotDateGroup::None)),
+        None => Some((f.name.clone(), PivotDateGroup::None, None)),
     }
 }
 
@@ -1291,9 +1389,9 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
                 continue;
             }
             let i = i as usize;
-            let Some((name, group)) = field_ref(cx, cache, i) else { continue };
+            let Some((name, date_group, num_group)) = field_ref(cx, cache, i) else { continue };
             let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
-            let mut f = PivotField { source_col: name.clone(), date_group: group, sort: PivotSort::None, collapsed_items: vec![] };
+            let mut f = PivotField { source_col: name.clone(), date_group, num_group, sort: PivotSort::None, collapsed_items: vec![] };
             if let Some(e) = pf(i) {
                 f.sort = match e.attr("sortType") {
                     Some("ascending") => PivotSort::Asc,
@@ -1317,7 +1415,7 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let mut page_filters = Vec::new();
     for p in &pages {
         let Some(i) = p.attr_i64("fld").filter(|i| *i >= 0).map(|i| i as usize) else { continue };
-        let Some((name, _)) = field_ref(cx, cache, i) else { continue };
+        let Some((name, _, _)) = field_ref(cx, cache, i) else { continue };
         let labels = cache.fields.get(i).map(|f| f.labels().to_vec()).unwrap_or_default();
         let selected = if let Some(k) = p.attr_u32("item") {
             labels.get(k as usize).map(|l| vec![l.clone()])

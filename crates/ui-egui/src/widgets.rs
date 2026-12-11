@@ -128,10 +128,19 @@ pub fn split_button(ui: &mut Ui, icon: Icon, accent: Option<Color32>, tip: &str)
 /// A one-line text field for a value stored in the workbook, which callers reload every frame. The text being typed is
 /// kept in egui memory until the field loses focus, then returned to commit (`None` when Escape cancels the edit).
 pub fn committed_text(ui: &mut Ui, id: egui::Id, current: &str, width: Option<f32>) -> Option<String> {
+    committed_text_hint(ui, id, current, width, None)
+}
+
+/// Same as [`committed_text`], with an optional placeholder hint text when empty.
+pub fn committed_text_hint(ui: &mut Ui, id: egui::Id, current: &str, width: Option<f32>, hint: Option<&str>) -> Option<String> {
     let width = width.unwrap_or(ui.spacing().text_edit_width);
     let draft = id.with("draft");
     let mut text = ui.data_mut(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| current.to_string());
-    let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
+    let mut edit = egui::TextEdit::singleline(&mut text).id(id).desired_width(width);
+    if let Some(h) = hint {
+        edit = edit.hint_text(h);
+    }
+    let r = ui.add(edit);
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(draft));
         return (!ui.input(|i| i.key_pressed(egui::Key::Escape))).then_some(text);

@@ -2379,6 +2379,7 @@ fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
             ("Doughnut", "doughnut", ""),
             ("Scatter", "scatter", ""),
             ("Radar", "radar", ""),
+            ("Histogram", "histogram", ""),
             ("Waterfall", "waterfall", ""),
             ("Funnel", "funnel", ""),
             ("Treemap", "treemap", ""),

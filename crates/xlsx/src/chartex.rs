@@ -87,6 +87,7 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
     let mut kind = None;
     let mut series = vec![];
     let mut data_labels = false;
+    let mut bin_width = None;
     for s in region.kids("series") {
         let layout = s.attr("layoutId").unwrap_or("");
         // A Pareto line belongs to its histogram.
@@ -95,6 +96,13 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
         }
         let k = kind_of(layout)?;
         kind.get_or_insert(k);
+        if k == ChartKind::Histogram && bin_width.is_none() {
+            bin_width = s
+                .path(&["layoutPr", "binning", "binSize"])
+                .and_then(|b| b.attr("val").filter(|v| !v.trim().is_empty()).or(Some(b.text.as_str())))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|w| w.is_finite() && *w > 0.0);
+        }
         let id = s.child_val("dataId").unwrap_or("");
         let (cat, val) = data.iter().find(|(i, _, _)| i == id).map(|(_, c, v)| (c.clone(), v.clone())).unwrap_or_default();
         data_labels |= s.path(&["dataLabels", "visibility"]).is_some_and(|v| v.flag("value", false));
@@ -135,6 +143,7 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
         source: None,
         by_rows: false,
         pivot: None,
+        bin_width,
     })
 }
 
@@ -308,7 +317,16 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         }
         let _ = write!(s, "<cx:dataId val=\"{i}\"/>");
         match ch.kind {
-            ChartKind::Histogram => s.push_str("<cx:layoutPr><cx:binning intervalClosed=\"r\"/></cx:layoutPr>"),
+            ChartKind::Histogram => match ch.bin_width.filter(|w| w.is_finite() && *w > 0.0) {
+                Some(w) => {
+                    let _ = write!(
+                        s,
+                        "<cx:layoutPr><cx:binning intervalClosed=\"r\"><cx:binSize val=\"{}\"/></cx:binning></cx:layoutPr>",
+                        crate::xml::num(w)
+                    );
+                }
+                None => s.push_str("<cx:layoutPr><cx:binning intervalClosed=\"r\"/></cx:layoutPr>"),
+            },
             ChartKind::BoxWhisker => s.push_str(
                 "<cx:layoutPr><cx:visibility meanLine=\"0\" meanMarker=\"1\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"exclusive\"/></cx:layoutPr>",
             ),

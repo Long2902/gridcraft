@@ -1209,17 +1209,74 @@ fn histogram(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     let Some((lo, hi)) = value_range(vals.iter().copied()) else { return };
     let n = vals.len();
     let span = hi - lo;
-    let mut bins = ((n as f64).sqrt().ceil() as usize).clamp(1, 100);
-    if !(span.is_finite() && span > 0.0) {
-        bins = 1;
-    }
-    let width = if bins == 1 && span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) { 1.0 } else { span / bins as f64 };
-    // Upper edge of each bin, exactly as shown in the labels below. Bins are right-inclusive (the first is closed on both sides), so a value
-    // equal to an edge belongs to the bin that ends there.
-    let edges: Vec<f64> = (0..bins).map(|b| if b + 1 == bins { hi.max(lo + b as f64 * width) } else { lo + (b + 1) as f64 * width }).collect();
+    let safe_edge = |lo: f64, hi: f64, step: f64, b: usize, bins: usize| -> f64 {
+        let direct = (b + 1) as f64 * step;
+        let cand = if direct.is_finite() && (lo + direct).is_finite() {
+            lo + direct
+        } else {
+            let half = (lo * 0.5) + (b + 1) as f64 * (step * 0.5);
+            let doubled = half * 2.0;
+            if doubled.is_finite() { doubled } else { hi }
+        };
+        if b + 1 == bins {
+            cand.max(hi)
+        } else if cand.is_finite() {
+            cand
+        } else {
+            hi
+        }
+    };
+    let (bins, width, edges): (usize, f64, Vec<f64>) = match chart.bin_width.filter(|bw| bw.is_finite() && *bw > 0.0) {
+        Some(bw) => {
+            if span == 0.0 {
+                let top = if (lo + bw).is_finite() { lo + bw } else { hi };
+                (1, bw, vec![top])
+            } else if !span.is_finite() {
+                let bins = 100;
+                let width = (hi / bins as f64) - (lo / bins as f64);
+                let width = if width.is_finite() && width > 0.0 { width } else { bw };
+                let edges = (0..bins).map(|b| safe_edge(lo, hi, width, b, bins)).collect();
+                (bins, width, edges)
+            } else {
+                let raw = span / bw;
+                let needed = if !raw.is_finite() {
+                    101.0
+                } else {
+                    let eps = 1e-9 * raw.max(1.0);
+                    if (raw - raw.round()).abs() <= eps { raw.round().max(1.0) } else { raw.ceil().max(1.0) }
+                };
+                if needed <= 100.0 {
+                    let bins = (needed as usize).clamp(1, 100);
+                    let edges = (0..bins).map(|b| safe_edge(lo, hi, bw, b, bins)).collect();
+                    (bins, bw, edges)
+                } else {
+                    let bins = 100;
+                    let width = span / bins as f64;
+                    let edges = (0..bins).map(|b| safe_edge(lo, hi, width, b, bins)).collect();
+                    (bins, width, edges)
+                }
+            }
+        }
+        None => {
+            let mut bins = ((n as f64).sqrt().ceil() as usize).clamp(1, 100);
+            if !(span.is_finite() && span > 0.0) {
+                bins = 1;
+            }
+            let width = if bins == 1 && span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) { 1.0 } else { span / bins as f64 };
+            // Upper edge of each bin, exactly as shown in the labels below. Bins are right-inclusive (the first is closed on both sides), so a value
+            // equal to an edge belongs to the bin that ends there.
+            let edges = (0..bins).map(|b| if b + 1 == bins { hi.max(lo + b as f64 * width) } else { lo + (b + 1) as f64 * width }).collect();
+            (bins, width, edges)
+        }
+    };
     let mut counts = vec![0usize; bins];
     for v in &vals {
-        let b = edges.partition_point(|e| e < v).min(bins - 1);
+        let b = edges
+            .partition_point(|&e| {
+                let tol = 1e-12 * e.abs().max(width);
+                e + tol < *v
+            })
+            .min(bins - 1);
         if let Some(c) = counts.get_mut(b) {
             *c += 1;
         }
@@ -1227,7 +1284,7 @@ fn histogram(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     let f = Fmt::new(&s.number_format);
     let labels: Vec<String> = (0..bins)
         .map(|b| {
-            let a = lo + b as f64 * width;
+            let a = if b == 0 { lo } else { edges.get(b - 1).copied().unwrap_or(lo) };
             let e = edges.get(b).copied().unwrap_or(a);
             let open = if b == 0 { '[' } else { '(' };
             format!("{open}{}, {}]", f.format(a, Some(width / 10.0)), f.format(e, Some(width / 10.0)))

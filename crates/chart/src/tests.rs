@@ -49,6 +49,7 @@ fn chart(kind: ChartKind) -> Chart {
         source: None,
         by_rows: false,
         pivot: None,
+        bin_width: None,
     }
 }
 
@@ -915,6 +916,57 @@ fn histogram_boundary_values_match_interval_labels() {
     let h = heights(&[0.0, 5.0, 5.0, 10.0, 15.0]);
     assert_eq!(h.len(), 3);
     assert!((h[0] / h[1] - 3.0).abs() < 0.01 && (h[1] - h[2]).abs() < 0.01, "{h:?}");
+}
+
+#[test]
+fn histogram_custom_bin_width_epsilon_cap_and_zero_span() {
+    let run = |vals: &[f64], bw: Option<f64>| {
+        let mut s = series("h", vals, [10, 20, 30, 255], ChartKind::Histogram);
+        s.number_format = "General".into();
+        let d = ChartData { palette: vec![], categories: vec![], series: vec![s] };
+        let mut c = chart(ChartKind::Histogram);
+        c.bin_width = bw;
+        let prims = render(&c, &d, 800.0, 400.0, &ApproxMeasure);
+        assert_sane(&prims, 800.0, 400.0);
+        let bars: Vec<f32> =
+            prims.iter().filter_map(|p| if let Prim::Rect { h, fill: Some([10, 20, 30, 255]), .. } = p { Some(*h) } else { None }).collect();
+        let labels: Vec<String> = texts(&prims).into_iter().filter(|t| t.starts_with('[') || t.starts_with('(')).map(str::to_string).collect();
+        (bars, labels)
+    };
+    // [0, 12] with binWidth = 5 -> 3 bins: [0, 5], (5, 10], (10, 15].
+    let (bars, labels) = run(&[0.0, 3.0, 5.0, 8.0, 12.0], Some(5.0));
+    assert_eq!(bars.len(), 3);
+    assert_eq!(labels, vec!["[0, 5.0]", "(5.0, 10.0]", "(10.0, 15.0]"]);
+    assert!((bars[0] / bars[1] - 3.0).abs() < 0.01 && (bars[1] - bars[2]).abs() < 0.01, "{bars:?}");
+
+    // Epsilon guard: [0.0, 0.3] with binWidth = 0.1 must yield 3 bins, not 4.
+    let (bars, labels) = run(&[0.0, 0.1, 0.2, 0.3], Some(0.1));
+    assert_eq!(bars.len(), 3, "{labels:?}");
+    assert_eq!(labels, vec!["[0, 0.10]", "(0.10, 0.20]", "(0.20, 0.30]"]);
+
+    // Float boundary tolerance: [0.7, 0.8, 0.9, 1.0] with binWidth = 0.1 -> counts [2, 1, 1] (0.8 in first bin).
+    let (bars, labels) = run(&[0.7, 0.8, 0.9, 1.0], Some(0.1));
+    assert_eq!(bars.len(), 3, "{labels:?}");
+    assert!((bars[0] / bars[1] - 2.0).abs() < 0.01 && (bars[1] - bars[2]).abs() < 0.01, "{bars:?}");
+
+    // Zero span: [5, 5, 5] with binWidth = 2 -> single bin [5, 7].
+    let (bars, labels) = run(&[5.0, 5.0, 5.0], Some(2.0));
+    assert_eq!(bars.len(), 1);
+    assert_eq!(labels, vec!["[5.0, 7.0]"]);
+
+    // Overflowing span: [-1e308, 0.0, 1e308] with custom binWidth stays finite and renders all 3 points.
+    let (huge_bars, huge_labels) = run(&[-1e308, 0.0, 1e308], Some(1.0));
+    assert_eq!(huge_bars.len(), 3);
+    assert!(huge_labels.iter().all(|l| !l.contains("inf") && !l.contains("NaN")), "{huge_labels:?}");
+
+    // Hostile tiny bin_width: safely capped at 100 bins without OOM or clipping hi.
+    let dense: Vec<f64> = (0..=100).map(|i| i as f64 * 10.0).collect();
+    let (bars, _) = run(&dense, Some(1e-6));
+    assert_eq!(bars.len(), 100);
+    assert!(bars[0] > 0.0 && bars[99] > 0.0, "data at endpoints must not be clipped");
+    // Sparse data with tiny bin_width still buckets endpoints (empty bins have zero-height rects dropped).
+    let (sparse_bars, _) = run(&[0.0, 500.0, 1000.0], Some(1e-6));
+    assert_eq!(sparse_bars.len(), 3);
 }
 
 #[test]

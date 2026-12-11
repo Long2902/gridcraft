@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group Field",
             ["PivotTable Analyze", "Group"],
             None,
-            "{pivot?, field, by: years|quarters|months|days|none, replace?}",
+            "{pivot?, field, by?: years|quarters|months|days|range|none | number, start?, end?, step?, replace?}",
             has_doc,
             group
         ),
@@ -682,13 +682,8 @@ fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
                             None => None,
                         };
                         add_to_area("insert.pivotTable", pt, &src, n, area, func, str_param(f, "name"), None)?;
-                        let by = group_param(str_param(f, "group"));
-                        if let Some(by) = by.filter(|b| *b != PivotDateGroup::None)
-                            && matches!(area, "rows" | "columns")
-                            && src.col(n).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
-                            && let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(n))
-                        {
-                            af.date_group = by;
+                        if matches!(area, "rows" | "columns") {
+                            apply_insert_field_group("insert.pivotTable", pt, &src, n, f)?;
                         }
                     }
                     _ => return Err(bad("insert.pivotTable", "fields are names or {field, func?, name?}")),
@@ -742,6 +737,21 @@ fn summarize_table(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---------------------------------------------------------------- queries
 
+fn axis_field_json(f: &PivotField) -> Json {
+    let mut obj = json!({
+        "field": f.source_col,
+        "sort": sort_name(f.sort),
+        "group": if f.num_group.is_some() { "range" } else { group_name(f.date_group) },
+        "collapsed": f.collapsed_items,
+    });
+    if let Some(ng) = f.num_group
+        && let Some(m) = obj.as_object_mut()
+    {
+        m.insert("numGroup".into(), json!({"start": ng.start, "end": ng.end, "step": ng.step}));
+    }
+    obj
+}
+
 fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
     json!({
         "id": pt.id,
@@ -750,8 +760,8 @@ fn pivot_json(wb: &Workbook, si: usize, pt: &PivotTable) -> Json {
         "anchor": pt.anchor.a1(),
         "range": pt.last_range.map(|r| r.a1()),
         "source": pt.source,
-        "rows": pt.rows.iter().map(|f| json!({"field": f.source_col, "sort": sort_name(f.sort), "group": group_name(f.date_group), "collapsed": f.collapsed_items})).collect::<Vec<_>>(),
-        "columns": pt.columns.iter().map(|f| json!({"field": f.source_col, "sort": sort_name(f.sort), "group": group_name(f.date_group), "collapsed": f.collapsed_items})).collect::<Vec<_>>(),
+        "rows": pt.rows.iter().map(axis_field_json).collect::<Vec<_>>(),
+        "columns": pt.columns.iter().map(axis_field_json).collect::<Vec<_>>(),
         "values": pt.values.iter().map(|v| json!({"field": v.source_col, "func": func_name(v.func), "name": v.name, "showAs": show_as_name(v.show_as), "numberFormat": v.number_format})).collect::<Vec<_>>(),
         "filters": pt.filters.iter().map(|f| json!({"field": f.source_col, "selected": f.selected, "report": !in_axes(pt, &f.source_col)})).collect::<Vec<_>>(),
         "layout": layout_name(pt.layout),
@@ -791,13 +801,22 @@ fn fields(s: &mut Session, p: &Json) -> Result<Json> {
                 if pt.filters.iter().any(|f| f.source_col.eq_ignore_ascii_case(h)) && !in_axes(pt, h) {
                     areas.push("filters");
                 }
-                json!({
+                let is_num = src.numeric.get(c).copied().unwrap_or(false);
+                let mut entry = json!({
                     "name": h,
-                    "numeric": src.numeric.get(c).copied().unwrap_or(false),
+                    "numeric": is_num,
                     "date": src.dates.get(c).copied().unwrap_or(false),
-                    "samples": pv::distinct_labels(&d.wb, src, c, PivotDateGroup::None, 5),
+                    "samples": pv::distinct_labels(&d.wb, src, c, pv::FieldGrouping::None, 5),
                     "areas": areas,
-                })
+                });
+                if is_num
+                    && let Some((mn, mx)) = col_min_max(src, c)
+                    && let Some(m) = entry.as_object_mut()
+                {
+                    m.insert("min".into(), json!(mn));
+                    m.insert("max".into(), json!(mx));
+                }
+                entry
             })
             .collect(),
         Err(_) => vec![],
@@ -1169,21 +1188,197 @@ fn group_param(v: Option<&str>) -> Option<PivotDateGroup> {
     })
 }
 
+fn col_min_max(src: &pv::Source, col: usize) -> Option<(f64, f64)> {
+    src.rows.iter().filter_map(|r| r.get(col).and_then(gridcraft_core::Value::as_f64).filter(|n| n.is_finite())).fold(None, |acc, v| match acc {
+        None => Some((v, v)),
+        Some((mn, mx)) => Some((mn.min(v), mx.max(v))),
+    })
+}
+
+fn default_num_step(start: f64, end: f64) -> f64 {
+    let span = end - start;
+    if !(span.is_finite() && span > 0.0) {
+        return 1.0;
+    }
+    let raw = span / 10.0;
+    if !(raw.is_finite() && raw > 0.0) {
+        return 1.0;
+    }
+    let pow = 10.0f64.powf(raw.log10().floor());
+    let norm = raw / pow;
+    let nice = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = nice * pow;
+    if step.is_finite() && step > 0.0 { step } else { 1.0 }
+}
+
+fn opt_finite_num(cmd: &str, p: &Json, key: &str) -> Result<Option<f64>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    match v {
+        Json::Null => Ok(None),
+        Json::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a finite number"))),
+        Json::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<f64>().ok().filter(|x| x.is_finite()).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a finite number")))
+            }
+        }
+        _ => Err(bad(cmd, format!("`{key}` must be a finite number"))),
+    }
+}
+
+fn resolve_num_group(cmd: &str, src: &pv::Source, field: &str, start: Option<f64>, end: Option<f64>, step: Option<f64>) -> Result<PivotNumGroup> {
+    let c = src.col(field).ok_or_else(|| bad(cmd, format!("no field `{field}` in the source data")))?;
+    if !src.numeric.get(c).copied().unwrap_or(false) {
+        return Err(other("Cannot group that selection."));
+    }
+    let Some((col_min, col_max)) = col_min_max(src, c) else {
+        return Err(other("Cannot group that selection."));
+    };
+    let start = start.unwrap_or(col_min);
+    let end = end.unwrap_or(col_max);
+    if !start.is_finite() || !end.is_finite() || end < start {
+        return Err(bad(cmd, "`end` must be greater than or equal to `start`"));
+    }
+    let step = step.unwrap_or_else(|| default_num_step(start, end));
+    let ng = PivotNumGroup { start, end, step };
+    if !ng.is_valid() {
+        return Err(bad(cmd, "`step` must be a positive finite number"));
+    }
+    Ok(ng)
+}
+
+fn apply_insert_field_group(cmd: &str, pt: &mut PivotTable, src: &pv::Source, field: &str, obj: &Json) -> Result<()> {
+    let start = opt_finite_num(cmd, obj, "start")?;
+    let end = opt_finite_num(cmd, obj, "end")?;
+    let step = opt_finite_num(cmd, obj, "step")?;
+    let grp = obj.get("group");
+    match grp {
+        Some(Json::String(raw)) => {
+            if raw.trim().eq_ignore_ascii_case("range") {
+                let ng = resolve_num_group(cmd, src, field, start, end, step)?;
+                if let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(field)) {
+                    af.date_group = PivotDateGroup::None;
+                    af.num_group = Some(ng);
+                }
+            } else if let Some(by) = group_param(Some(raw)).filter(|b| *b != PivotDateGroup::None)
+                && src.col(field).and_then(|c| src.numeric.get(c).copied()).unwrap_or(false)
+                && let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(field))
+            {
+                af.date_group = by;
+                af.num_group = None;
+            }
+        }
+        Some(Json::Number(n)) => {
+            let s = n.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| bad(cmd, "`group` step must be a positive finite number"))?;
+            let ng = resolve_num_group(cmd, src, field, start, end, step.or(Some(s)))?;
+            if let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(field)) {
+                af.date_group = PivotDateGroup::None;
+                af.num_group = Some(ng);
+            }
+        }
+        Some(Json::Object(_)) => {
+            let Some(gobj) = grp else { return Ok(()) };
+            let gs = opt_finite_num(cmd, gobj, "start")?.or(start);
+            let ge = opt_finite_num(cmd, gobj, "end")?.or(end);
+            let gstep = match opt_finite_num(cmd, gobj, "step")? {
+                Some(s) => Some(s),
+                None => opt_finite_num(cmd, gobj, "by")?.or(step),
+            };
+            let ng = resolve_num_group(cmd, src, field, gs, ge, gstep)?;
+            if let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(field)) {
+                af.date_group = PivotDateGroup::None;
+                af.num_group = Some(ng);
+            }
+        }
+        None | Some(Json::Null) if start.is_some() || end.is_some() || step.is_some() => {
+            let ng = resolve_num_group(cmd, src, field, start, end, step)?;
+            if let Some(af) = pt.rows.iter_mut().chain(pt.columns.iter_mut()).find(|x| x.source_col.eq_ignore_ascii_case(field)) {
+                af.date_group = PivotDateGroup::None;
+                af.num_group = Some(ng);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+enum GroupRequest {
+    None,
+    Date(PivotDateGroup),
+    Num { start: Option<f64>, end: Option<f64>, step: Option<f64> },
+}
+
 fn group(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.group";
     let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
-    let raw = str_param(p, "by").unwrap_or("months");
-    let by = group_param(Some(raw)).ok_or_else(|| bad(C, format!("unknown grouping `{raw}` (years|quarters|months|days|none)")))?;
-    update(s, p, |pt, src, _| {
-        if by != PivotDateGroup::None {
-            let c = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
-            if !src.numeric.get(c).copied().unwrap_or(false) {
-                return Err(other("Cannot group that selection."));
+    let start = opt_finite_num(C, p, "start")?;
+    let end = opt_finite_num(C, p, "end")?;
+    let step = opt_finite_num(C, p, "step")?;
+    let req = match p.get("by") {
+        Some(Json::String(raw)) => {
+            let t = raw.trim();
+            if t.eq_ignore_ascii_case("range") {
+                GroupRequest::Num { start, end, step }
+            } else if let Some(dg) = group_param(Some(t)) {
+                if dg == PivotDateGroup::None { GroupRequest::None } else { GroupRequest::Date(dg) }
+            } else if let Ok(n) = t.parse::<f64>() {
+                if !n.is_finite() || n <= 0.0 {
+                    return Err(bad(C, "`by` must be a positive finite number"));
+                }
+                GroupRequest::Num { start, end, step: step.or(Some(n)) }
+            } else {
+                return Err(bad(C, format!("unknown grouping `{raw}` (years|quarters|months|days|range|none)")));
             }
         }
-        let f = axis_field(C, pt, &field)?;
-        f.date_group = by;
-        f.collapsed_items.clear();
+        Some(Json::Number(n)) => {
+            let v = n.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| bad(C, "`by` must be a positive finite number"))?;
+            GroupRequest::Num { start, end, step: step.or(Some(v)) }
+        }
+        None | Some(Json::Null) => {
+            if start.is_some() || end.is_some() || step.is_some() {
+                GroupRequest::Num { start, end, step }
+            } else {
+                GroupRequest::Date(PivotDateGroup::Months)
+            }
+        }
+        Some(_) => return Err(bad(C, "`by` must be years|quarters|months|days|range|none or a positive number")),
+    };
+    update(s, p, |pt, src, _| {
+        match req {
+            GroupRequest::None => {
+                let f = axis_field(C, pt, &field)?;
+                f.date_group = PivotDateGroup::None;
+                f.num_group = None;
+                f.collapsed_items.clear();
+            }
+            GroupRequest::Date(by) => {
+                let c = src.col(&field).ok_or_else(|| bad(C, format!("no field `{field}` in the source data")))?;
+                if !src.numeric.get(c).copied().unwrap_or(false) {
+                    return Err(other("Cannot group that selection."));
+                }
+                let f = axis_field(C, pt, &field)?;
+                f.date_group = by;
+                f.num_group = None;
+                f.collapsed_items.clear();
+            }
+            GroupRequest::Num { start, end, step } => {
+                let ng = resolve_num_group(C, src, &field, start, end, step)?;
+                let f = axis_field(C, pt, &field)?;
+                f.date_group = PivotDateGroup::None;
+                f.num_group = Some(ng);
+                f.collapsed_items.clear();
+            }
+        }
         Ok(json!({}))
     })
 }
@@ -1199,7 +1394,7 @@ fn collapse(s: &mut Session, p: &Json) -> Result<Json> {
             Some(v) => v.clone(),
             None => {
                 let f = pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(&field));
-                let g = f.map(|f| f.date_group).unwrap_or_default();
+                let g = f.map(pv::FieldGrouping::of).unwrap_or_default();
                 match src.col(&field) {
                     Some(c) => pv::distinct_labels(wb, src, c, g, 100_000),
                     None => vec![],
@@ -1451,6 +1646,7 @@ fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
         source: None,
         by_rows: false,
         pivot: Some(link),
+        bin_width: None,
     };
     edit(s, |cx| {
         cx.sheet_mut(si)?.charts.push(chart);
@@ -1463,7 +1659,7 @@ fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
 fn suggestions(wb: &Workbook, src: &pv::Source) -> Vec<Json> {
     let n = src.headers.len();
     let h = |i: usize| src.headers.get(i).cloned().unwrap_or_default();
-    let distinct = |i: usize| pv::distinct_labels(wb, src, i, PivotDateGroup::None, 1001).len();
+    let distinct = |i: usize| pv::distinct_labels(wb, src, i, pv::FieldGrouping::None, 1001).len();
     let records = src.rows.len().max(1);
     let is_num = |i: usize| src.numeric.get(i).copied().unwrap_or(false);
     let is_date = |i: usize| src.dates.get(i).copied().unwrap_or(false);
@@ -2313,5 +2509,115 @@ mod tests {
         s.execute("pivot.collapse", json!({"field": "Grp"})).unwrap();
         // 64 Sub items under the collapsed "g" show as one column group: (1 + grand total) x 256 columns fit.
         s.execute("pivot.addField", json!({"field": "Sub", "area": "columns"})).unwrap();
+    }
+
+    #[test]
+    fn numeric_range_grouping_bai8_sorting_filtering_and_collapse() {
+        let mut s = Session::new();
+        s.new_workbook();
+        let rows = json!([
+            ["Name", "Dept", "Age", "Salary"],
+            ["An", "IT", 18, 400],
+            ["Binh", "HR", 24, 500],
+            ["Chi", "IT", 25, 900],
+            ["Dung", "HR", 40, 1100],
+            ["Em", "IT", 60, 1500],
+            ["Giang", "HR", 65, 700]
+        ]);
+        s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+        s.execute("insert.pivotTable", json!({"source": "A1:D7", "rows": ["Age", "Dept"], "values": ["Salary"]})).unwrap();
+
+        // pivot.fields exposes min/max for numeric columns.
+        let info = s.execute("pivot.fields", json!({})).unwrap();
+        let age_info = info["fields"].as_array().unwrap().iter().find(|f| f["name"] == "Age").unwrap();
+        assert_eq!(age_info["min"], 18.0);
+        assert_eq!(age_info["max"], 65.0);
+
+        // Bai 8 cau 7: group Age by [25..60] step 35 -> <25, 25-60, >60 in numeric bucket order!
+        s.execute("pivot.group", json!({"field": "Age", "by": "range", "start": 25, "end": 60, "step": 35})).unwrap();
+        let r_lt = find_row(&s, "<25").unwrap();
+        let r_mid = find_row(&s, "25-60").unwrap();
+        let r_gt = find_row(&s, ">60").unwrap();
+        assert!(r_lt < r_mid && r_mid < r_gt, "numeric buckets must sort numerically: {r_lt}, {r_mid}, {r_gt}");
+        assert_eq!(val(&s, &CellRef::new(r_lt, 1).a1()), Value::Number(900.0));
+        assert_eq!(val(&s, &CellRef::new(r_mid, 1).a1()), Value::Number(3500.0));
+        assert_eq!(val(&s, &CellRef::new(r_gt, 1).a1()), Value::Number(700.0));
+
+        // Collapse all items on numerically grouped field uses grouped labels.
+        let col_res = s.execute("pivot.collapse", json!({"field": "Age", "collapse": true})).unwrap();
+        let collapsed: Vec<&str> = col_res["collapsed"].as_array().unwrap().iter().filter_map(Json::as_str).collect();
+        assert_eq!(collapsed, vec!["<25", "25-60", ">60"]);
+        assert!(find_row(&s, "IT").is_none());
+
+        // Filter on numerically grouped field works with grouped bucket labels.
+        s.execute("pivot.filter", json!({"field": "Age", "selected": ["<25", "25-60"]})).unwrap();
+        assert!(find_row(&s, "<25").is_some());
+        assert!(find_row(&s, "25-60").is_some());
+        assert!(find_row(&s, ">60").is_none());
+        let gt = find_row(&s, "Grand Total").unwrap();
+        assert_eq!(val(&s, &CellRef::new(gt, 1).a1()), Value::Number(4400.0));
+
+        // Pivot JSON reports group="range" and numGroup.
+        let pinfo = s.execute("pivot.fields", json!({})).unwrap();
+        assert_eq!(pinfo["rows"][0]["group"], "range");
+        assert_eq!(pinfo["rows"][0]["numGroup"], json!({"start": 25.0, "end": 60.0, "step": 35.0}));
+
+        // Ungroup restores individual numbers and clears num_group.
+        s.execute("pivot.filter", json!({"field": "Age", "selected": null})).unwrap();
+        s.execute("pivot.group", json!({"field": "Age", "by": "none"})).unwrap();
+        assert_eq!(pt(&s).rows[0].num_group, None);
+        assert_eq!(pt(&s).rows[0].date_group, gridcraft_model::PivotDateGroup::None);
+    }
+
+    #[test]
+    fn numeric_range_grouping_validation_and_hostile_bounds() {
+        let mut s = sales();
+        s.execute("insert.pivotTable", json!({"rows": ["Sales"], "values": ["Units"]})).unwrap();
+        // Numeric `by` shorthand + auto start/end.
+        s.execute("pivot.group", json!({"field": "Sales", "by": 50})).unwrap();
+        let ng = pt(&s).rows[0].num_group.unwrap();
+        assert_eq!((ng.start, ng.end, ng.step), (15.0, 120.0, 50.0));
+
+        // Switching to date group clears num_group; switching back clears date_group.
+        s.execute("pivot.group", json!({"field": "Sales", "by": "years"})).unwrap();
+        assert_eq!(pt(&s).rows[0].num_group, None);
+        assert_eq!(pt(&s).rows[0].date_group, gridcraft_model::PivotDateGroup::Years);
+
+        // Validation errors.
+        assert!(s.execute("pivot.group", json!({"field": "Sales", "by": "range", "start": 100, "end": 50, "step": 10})).is_err());
+        assert!(s.execute("pivot.group", json!({"field": "Sales", "by": "range", "start": 0, "end": 100, "step": 0})).is_err());
+        assert!(s.execute("pivot.group", json!({"field": "Sales", "by": "range", "start": 0, "end": 100, "step": -5})).is_err());
+        assert!(s.execute("pivot.group", json!({"field": "Sales", "by": -10})).is_err());
+        // Non-numeric column rejected.
+        s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).unwrap();
+        assert!(s.execute("pivot.group", json!({"field": "Region", "by": "range", "start": 0, "end": 10, "step": 5})).is_err());
+
+        // Hostile tiny step is safely bounded and never panics/OOMs.
+        s.execute("pivot.group", json!({"field": "Sales", "by": "range", "start": 0, "end": 1_000_000, "step": 1e-6})).unwrap();
+        let last = pt(&s).last_range.unwrap();
+        assert!(last.height() >= 2 && last.height() <= 200);
+    }
+
+    #[test]
+    fn insert_pivot_accepts_numeric_range_group() {
+        let mut s = sales();
+        s.execute(
+            "insert.pivotTable",
+            json!({"rows": [{"field": "Sales", "group": "range", "start": 25, "end": 100, "step": 75}], "values": ["Units"]}),
+        )
+        .unwrap();
+        assert!(find_row(&s, "<25").is_some());
+        assert!(find_row(&s, "25-100").is_some());
+        assert!(find_row(&s, ">100").is_some());
+
+        // Invalid `by` inside group object must propagate an error instead of being ignored.
+        let mut s2 = sales();
+        assert!(
+            s2.execute(
+                "insert.pivotTable",
+                json!({"rows": [{"field": "Sales", "group": {"start": 0, "end": 100, "by": "abc"}}], "values": ["Units"]}),
+            )
+            .is_err()
+        );
     }
 }

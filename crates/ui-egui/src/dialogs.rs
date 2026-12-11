@@ -644,6 +644,105 @@ impl Dialog {
                 vec![Text { key: "name", label: "Name:" }, Text { key: "formula", label: "Formula:" }],
                 json!({"pivot": p("pivot"), "name": p("name"), "formula": p("formula")}),
             ),
+            "pivotGroup" => {
+                let fmt_num = |k: &str| match params.get(k) {
+                    Some(Json::Number(n)) => n.as_f64().map(gridcraft_engine::core::number_to_text).unwrap_or_default(),
+                    Some(Json::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let pivot = p("pivot").as_str().unwrap_or("").to_string();
+                let field = p("field").as_str().unwrap_or("").to_string();
+                let mut start = fmt_num("start");
+                let mut end = fmt_num("end");
+                let mut step = fmt_num("step");
+                if (start.is_empty() || end.is_empty() || step.is_empty())
+                    && !field.is_empty()
+                    && let Ok(info) = app.session.run("pivot.fields", if pivot.is_empty() { json!({}) } else { json!({"pivot": pivot}) })
+                {
+                    if let Some(ng) = info["rows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(info["columns"].as_array().into_iter().flatten())
+                        .find(|x| x["field"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&field)))
+                        .and_then(|x| x.get("numGroup"))
+                    {
+                        if start.is_empty()
+                            && let Some(v) = ng["start"].as_f64()
+                        {
+                            start = gridcraft_engine::core::number_to_text(v);
+                        }
+                        if end.is_empty()
+                            && let Some(v) = ng["end"].as_f64()
+                        {
+                            end = gridcraft_engine::core::number_to_text(v);
+                        }
+                        if step.is_empty()
+                            && let Some(v) = ng["step"].as_f64()
+                        {
+                            step = gridcraft_engine::core::number_to_text(v);
+                        }
+                    }
+                    if (start.is_empty() || end.is_empty())
+                        && let Some(ci) = info["fields"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&field)))
+                    {
+                        if start.is_empty()
+                            && let Some(v) = ci["min"].as_f64()
+                        {
+                            start = gridcraft_engine::core::number_to_text(v);
+                        }
+                        if end.is_empty()
+                            && let Some(v) = ci["max"].as_f64()
+                        {
+                            end = gridcraft_engine::core::number_to_text(v);
+                        }
+                    }
+                }
+                if step.is_empty() {
+                    if let (Ok(s), Ok(e)) = (start.parse::<f64>(), end.parse::<f64>())
+                        && s.is_finite()
+                        && e.is_finite()
+                        && e > s
+                    {
+                        let raw = (e - s) / 10.0;
+                        let raw = if raw.is_finite() { raw } else { (e / 10.0) - (s / 10.0) };
+                        if raw.is_finite() && raw > 0.0 {
+                            let pow = 10.0f64.powf(raw.log10().floor());
+                            let norm = raw / pow;
+                            let nice = if norm <= 1.0 {
+                                1.0
+                            } else if norm <= 2.0 {
+                                2.0
+                            } else if norm <= 5.0 {
+                                5.0
+                            } else {
+                                10.0
+                            };
+                            let candidate = nice * pow;
+                            step = if candidate.is_finite() && candidate > 0.0 {
+                                gridcraft_engine::core::number_to_text(candidate)
+                            } else {
+                                gridcraft_engine::core::number_to_text(raw)
+                            };
+                        } else {
+                            step = "10".into();
+                        }
+                    } else {
+                        step = "10".into();
+                    }
+                }
+                let mut d = Dialog::custom(
+                    "pivotGroup",
+                    "Grouping",
+                    json!({"pivot": pivot, "field": field, "by": "range", "start": start, "end": end, "step": step}),
+                );
+                d.command = Some("pivot.group");
+                d
+            }
             "goToSpecial" => Dialog::form(
                 "goToSpecial",
                 "Go To Special",
@@ -1014,6 +1113,14 @@ fn build_params(d: &Dialog) -> Json {
                 }
             }
         }
+        "pivotGroup" => {
+            if let Some(m) = v.as_object_mut() {
+                if m.get("pivot").and_then(Json::as_str).is_some_and(|s| s.trim().is_empty()) {
+                    m.remove("pivot");
+                }
+                m.insert("by".into(), json!("range"));
+            }
+        }
         _ => {}
     }
     v
@@ -1070,7 +1177,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                     ui.label(format!("{} engine commands are available. See docs/mcp.md and docs/control-protocol.md.", gridcraft_engine::command_specs().len()));
                 }
-                "about" => about(ui, &mut d),
+                "about" => about(app, ui, &mut d),
+                "pivotGroup" => pivot_group(app, ui, &mut d, &mut confirm, &mut open),
                 "journal" => {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for (id, p) in app.session.journal.iter().rev().take(500) {
@@ -1471,11 +1579,15 @@ fn form_fields(ui: &mut egui::Ui, d: &mut Dialog) {
 
 /// Help ▸ About GridCraft: the app, its contributors and the AI models that helped. The credits
 /// are compiled in (`crate::credits`, docs/contributors.md).
-fn about(ui: &mut egui::Ui, d: &mut Dialog) {
-    if (d.tab == "Contributors" && !false) || (d.tab == "Models" && !false) { d.tab = "About".into(); }
+fn about(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+    if (d.tab == "Contributors" && !false) || (d.tab == "Models" && !false) {
+        d.tab = "About".into();
+    }
     ui.horizontal(|ui| {
         for tab in ["About", "Contributors", "Models"] {
-            if (tab == "Contributors" && !false) || (tab == "Models" && !false) { continue; }
+            if (tab == "Contributors" && !false) || (tab == "Models" && !false) {
+                continue;
+            }
             if ui.selectable_label(d.tab == tab, tab).clicked() {
                 d.tab = tab.to_string();
             }
@@ -1494,7 +1606,65 @@ fn about(ui: &mut egui::Ui, d: &mut Dialog) {
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(4.0);
             // Mô tả About đã được ẩn (chỉ giữ lại thông tin pháp lý bắt buộc).
-                        ui.hyperlink_to("Mã nguồn trên GitHub", "https://github.com/Long2902/gridcraft");
+            ui.hyperlink_to("Mã nguồn trên GitHub", "https://github.com/Long2902/gridcraft");
+            if app.services.updater.is_some() {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                crate::updater::controls_ui(app, ui);
+            }
+        }
+    }
+}
+
+/// PivotTable numeric range grouping dialog (`Starting at` / `Ending at` / `By`).
+fn pivot_group(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+    let text = |d: &Dialog, k: &str| {
+        d.values
+            .get(k)
+            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() }))
+            .unwrap_or_default()
+    };
+    let field = text(d, "field");
+    if !field.is_empty() {
+        ui.label(egui::RichText::new(format!("Field: {field}")).strong());
+        ui.add_space(4.0);
+    }
+    egui::Grid::new("pivot_group_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+        for (key, label) in [("start", "Starting at:"), ("end", "Ending at:"), ("step", "By:")] {
+            ui.label(label);
+            let mut val = text(d, key);
+            if ui.add(egui::TextEdit::singleline(&mut val).desired_width(180.0)).changed() {
+                d.values.insert(key.into(), json!(val));
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(8.0);
+    let mut ungroup = false;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let lang = crate::i18n::current(ui.ctx());
+        let ok = ui.add(
+            egui::Button::new(egui::RichText::new(format!("   {}   ", lang.tr("OK"))).color(Color32::WHITE))
+                .fill(crate::theme::Tokens::get(ui.ctx()).accent),
+        );
+        if ok.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            *confirm = true;
+        }
+        if ui.button(format!(" {} ", lang.tr("Cancel"))).clicked() {
+            *open = false;
+        }
+        if ui.button(format!(" {} ", lang.tr("Ungroup"))).clicked() {
+            ungroup = true;
+        }
+    });
+    if ungroup {
+        let pivot = text(d, "pivot");
+        let params =
+            if pivot.trim().is_empty() { json!({"field": field, "by": "none"}) } else { json!({"pivot": pivot, "field": field, "by": "none"}) };
+        match app.run("pivot.group", params) {
+            Ok(_) => *open = false,
+            Err(e) => app.message = Some((d.title.clone(), crate::clean_error(&e))),
         }
     }
 }

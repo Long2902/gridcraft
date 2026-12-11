@@ -482,6 +482,7 @@ fn chartex_parts_as_excel_expects_them() {
         source: None,
         by_rows: false,
         pivot: None,
+        bin_width: None,
     });
     wb.sheets = vec![std::sync::Arc::new(sheet)];
     let bytes = crate::write_xlsx(&wb).unwrap();
@@ -510,6 +511,69 @@ fn chartex_parts_as_excel_expects_them() {
     assert!(back.names.is_empty());
     let s = &back.sheet(0).unwrap().charts[0].series[0];
     assert_eq!((s.name.as_deref(), s.categories.as_deref(), s.values.as_str()), (Some("Data!$B$1"), Some("Data!$A$2:$A$5"), "Data!$B$2:$B$5"));
+}
+
+#[test]
+fn histogram_bin_width_round_trips_in_chartex() {
+    use gridcraft_model::{Chart, ChartKind, LegendPos, Series};
+    let mut wb = gridcraft_model::Workbook::new();
+    let mut sheet = gridcraft_model::Sheet::new("Data");
+    sheet.charts.push(Chart {
+        id: 1,
+        kind: ChartKind::Histogram,
+        anchor: Default::default(),
+        title: Some("Scores".into()),
+        series: vec![Series { name: Some("Data!$A$1".into()), categories: None, values: "Data!$A$2:$A$10".into(), ..Default::default() }],
+        legend: LegendPos::None,
+        data_labels: false,
+        gridlines: true,
+        style: 2,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        bin_width: Some(5.0),
+    });
+    sheet.charts.push(Chart {
+        id: 2,
+        kind: ChartKind::Histogram,
+        anchor: Default::default(),
+        title: Some("Auto".into()),
+        series: vec![Series { name: Some("Data!$A$1".into()), categories: None, values: "Data!$A$2:$A$10".into(), ..Default::default() }],
+        legend: LegendPos::None,
+        data_labels: false,
+        gridlines: true,
+        style: 2,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        bin_width: None,
+    });
+    wb.sheets = vec![std::sync::Arc::new(sheet)];
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut part = |n: &str| {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut z.by_name(n).unwrap(), &mut s).unwrap();
+        s
+    };
+    let cx1 = part("xl/charts/chartEx1.xml");
+    assert!(cx1.contains(r#"<cx:binning intervalClosed="r"><cx:binSize val="5"/></cx:binning>"#), "{cx1}");
+    let cx2 = part("xl/charts/chartEx2.xml");
+    assert!(cx2.contains(r#"<cx:binning intervalClosed="r"/>"#), "{cx2}");
+    assert!(!cx2.contains("binSize"), "{cx2}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let charts = &back.sheet(0).unwrap().charts;
+    assert_eq!(charts.len(), 2);
+    assert_eq!(charts[0].kind, ChartKind::Histogram);
+    assert_eq!(charts[0].bin_width, Some(5.0));
+    assert_eq!(charts[1].kind, ChartKind::Histogram);
+    assert_eq!(charts[1].bin_width, None);
 }
 
 /// #377: a WordArt-style text box keeps its run size, bold, typeface, text fill and outline, its

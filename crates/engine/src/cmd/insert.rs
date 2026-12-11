@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Chart",
             ["Insert", "Charts"],
             None,
-            "{range?, type?: column|bar|line|pie|doughnut|area|scatter|bubble|radar|combo|histogram|waterfall|funnel|treemap|sunburst|boxWhisker|stock, subtype?: clustered|stacked|stacked100|markers, title?, at?: \"H2\", width?, height?}",
+            "{range?, type?: column|bar|line|pie|doughnut|area|scatter|bubble|radar|combo|histogram|waterfall|funnel|treemap|sunburst|boxWhisker|stock, subtype?: clustered|stacked|stacked100|markers, title?, at?: \"H2\", width?, height?, binWidth?}",
             has_doc,
             insert_chart
         ),
@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Chart Properties",
             ["Chart Design"],
             None,
-            "{chart?: id, type?, title?, legend?: none|bottom|top|left|right, dataLabels?, gridlines?, style?, xTitle?, yTitle?, at?, width?, height?, dx?, dy?}",
+            "{chart?: id, type?, title?, legend?: none|bottom|top|left|right, dataLabels?, gridlines?, style?, xTitle?, yTitle?, at?, width?, height?, dx?, dy?, binWidth?}",
             has_doc,
             chart_set
         ),
@@ -712,6 +712,33 @@ pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'st
     Ok(out)
 }
 
+/// Parses `binWidth` (or alias `binSize`): `Ok(None)` when absent, `Ok(Some(None))` when
+/// explicitly reset (`null`, `""`, `"auto"`), `Ok(Some(Some(w)))` for a positive finite width.
+fn bin_width_param(cmd: &str, p: &Json) -> Result<Option<Option<f64>>> {
+    let Some(raw) = p.get("binWidth").or_else(|| p.get("binSize")) else {
+        return Ok(None);
+    };
+    match raw {
+        Json::Null => Ok(Some(None)),
+        Json::Number(n) => match n.as_f64() {
+            Some(w) if w.is_finite() && w > 0.0 => Ok(Some(Some(w))),
+            _ => Err(bad(cmd, "`binWidth` must be a positive finite number")),
+        },
+        Json::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                Ok(Some(None))
+            } else {
+                match t.parse::<f64>() {
+                    Ok(w) if w.is_finite() && w > 0.0 => Ok(Some(Some(w))),
+                    _ => Err(bad(cmd, "`binWidth` must be a positive finite number or \"auto\"")),
+                }
+            }
+        }
+        _ => Err(bad(cmd, "`binWidth` must be a positive finite number or null")),
+    }
+}
+
 /// The chart `insert.chart` would insert for these params, without inserting it: the sheet it
 /// goes on and the chart (previews in the Recommended Charts dialog).
 pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
@@ -719,6 +746,7 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
     if r.count() > MAX_CHART_CELLS {
         return Err(bad("insert.chart", "range too large for a chart"));
     }
+    let bin_width = bin_width_param("insert.chart", p)?.flatten();
     let mut t = str_param(p, "type").unwrap_or("column").to_string();
     let mut sub = str_param(p, "subtype").unwrap_or("").to_string();
     if t == "auto" {
@@ -770,6 +798,7 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         source: Some(format!("{}!{}", gridcraft_formula::quote_sheet(&sh.name), r.a1())),
         by_rows,
         pivot: None,
+        bin_width,
     };
     Ok((sheet, chart))
 }
@@ -797,6 +826,7 @@ fn find_chart(s: &Session, p: &Json) -> Result<(usize, usize)> {
 fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ci) = find_chart(s, p)?;
     let at = cell_param_on(s, p, "at", si)?;
+    let bin_width = bin_width_param("chart.set", p)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let Some(c) = sh.charts.get_mut(ci) else { return Ok(Json::Null) };
@@ -844,6 +874,9 @@ fn chart_set(s: &mut Session, p: &Json) -> Result<Json> {
         }
         if let Some(v) = f64_param(p, "dy") {
             c.anchor.dy = v as f32;
+        }
+        if let Some(bw) = bin_width {
+            c.bin_width = bw;
         }
         Ok(Json::Null)
     })

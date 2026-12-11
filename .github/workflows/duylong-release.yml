@@ -1,0 +1,182 @@
+name: DuyLong Excel Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.1; leave empty to use v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: duylong-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    name: Build & Publish Windows x64 (.msi + portable .zip)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          if (-not (Test-Path -LiteralPath (Join-Path $tools 'wix.exe'))) {
+            dotnet tool install --global wix --version 5.0.2
+            if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed ($LASTEXITCODE)" }
+          }
+          $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inWorkspacePkg = $false
+          $cargoVer = $null
+          foreach ($line in Get-Content -Path Cargo.toml) {
+            if ($line -match '^\s*\[workspace\.package\]\s*$') {
+              $inWorkspacePkg = $true
+              continue
+            }
+            if ($inWorkspacePkg -and $line -match '^\s*\[') {
+              break
+            }
+            if ($inWorkspacePkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVer = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVer) { throw "Could not read [workspace.package] version from Cargo.toml" }
+
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'tag') {
+            $tag = $env:REF_NAME.Trim()
+          } elseif ($env:INPUT_TAG -and $env:INPUT_TAG.Trim()) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$cargoVer"
+          }
+
+          if ($tag -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: '$tag' (expected vMAJOR.MINOR.PATCH[-prerelease])"
+          }
+
+          $ver = $tag -replace '^[vV]', ''
+          if ($ver -ne $cargoVer) {
+            throw "Release tag version '$ver' does not match [workspace.package] version '$cargoVer' in Cargo.toml"
+          }
+
+          $isPrerelease = if ($ver -like '*-*') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "Release tag: $tag (version: $ver, prerelease: $isPrerelease)"
+
+      - name: Build Windows x64 MSI and portable ZIP
+        shell: pwsh
+        env:
+          GRIDCRAFT_VERSION: ${{ steps.meta.outputs.version }}
+          GRIDCRAFT_BUILD_SHA: ${{ github.sha }}
+          DIST: ${{ github.workspace }}\dist\release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & pwsh -NoProfile -File packaging/windows/package.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          DIST: ${{ github.workspace }}\dist\release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = $env:DIST
+          $files = Get-ChildItem -Path $dist -File | Where-Object { $_.Extension -in @('.msi', '.zip') } | Sort-Object Name
+          if ($files.Count -lt 2) { throw "Expected both .msi and -portable.zip in $dist" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $sumsPath = Join-Path $dist "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumsPath, $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content $sumsPath
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duylong-excel-windows-x64
+          path: |
+            dist/release/*.msi
+            dist/release/*-portable.zip
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DIST: ${{ github.workspace }}\dist\release
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = $env:DIST
+          $assets = @(Get-ChildItem -Path $dist -File | Where-Object { $_.Extension -in @('.msi', '.zip') -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
+          if ($assets.Count -lt 3) { throw "Expected .msi, -portable.zip, and SHA256SUMS.txt in $dist" }
+
+          $prevEap = $ErrorActionPreference
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & gh release view $env:RELEASE_TAG 1>$null 2>$null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+
+          if (-not $exists) {
+            $createArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              '--draft',
+              '--target', $env:TARGET_SHA,
+              '--title', "DuyLong Excel v$env:RELEASE_VERSION",
+              '--generate-notes'
+            )
+            if ($env:RELEASE_PRERELEASE -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+          & gh release upload $env:RELEASE_TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+
+          & gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed ($LASTEXITCODE)" }

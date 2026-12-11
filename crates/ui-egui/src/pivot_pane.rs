@@ -135,15 +135,38 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                                         app.run_or_alert("pivot.sort", json!({"pivot": name, "field": f, "order": o}));
                                     }
                                 }
-                                for (g, l) in [
-                                    ("years", "Group by Years"),
-                                    ("quarters", "Group by Quarters"),
-                                    ("months", "Group by Months"),
-                                    ("none", "Ungroup"),
-                                ] {
+                                for (g, l) in [("years", "Group by Years"), ("quarters", "Group by Quarters"), ("months", "Group by Months")] {
                                     if ui.button(lang.tr(l)).clicked() {
                                         app.run_or_alert("pivot.group", json!({"pivot": name, "field": f, "by": g}));
                                     }
+                                }
+                                if ui.button(lang.tr("Group by Range…")).clicked() {
+                                    let existing = info["rows"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .chain(info["columns"].as_array().into_iter().flatten())
+                                        .find(|x| x["field"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&f)))
+                                        .and_then(|x| x.get("numGroup"))
+                                        .cloned();
+                                    let col_info = fields.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&f)));
+                                    let mut params = json!({"pivot": name, "field": f});
+                                    if let Some(ng) = existing {
+                                        params["start"] = ng["start"].clone();
+                                        params["end"] = ng["end"].clone();
+                                        params["step"] = ng["step"].clone();
+                                    } else if let Some(ci) = col_info {
+                                        if let Some(mn) = ci.get("min").filter(|v| !v.is_null()) {
+                                            params["start"] = mn.clone();
+                                        }
+                                        if let Some(mx) = ci.get("max").filter(|v| !v.is_null()) {
+                                            params["end"] = mx.clone();
+                                        }
+                                    }
+                                    app.open_dialog("pivotGroup", params);
+                                }
+                                if ui.button(lang.tr("Ungroup")).clicked() {
+                                    app.run_or_alert("pivot.group", json!({"pivot": name, "field": f, "by": "none"}));
                                 }
                             }
                             ui.separator();

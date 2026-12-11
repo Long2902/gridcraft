@@ -502,6 +502,9 @@ pub struct Chart {
     /// whenever the PivotTable is refreshed or its layout changes.
     #[serde(default)]
     pub pivot: Option<String>,
+    /// Histogram bin width (`<cx:binning><cx:binSize val="..."/>`); `None` = automatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_width: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1020,6 +1023,153 @@ pub enum PivotDateGroup {
     Days,
 }
 
+/// Maximum number of buckets generated for a PivotTable numeric range group.
+pub const MAX_PIVOT_NUM_BUCKETS: usize = 10_000;
+
+/// Numeric range grouping of a PivotTable field (`Starting at` / `Ending at` / `By`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PivotNumGroup {
+    pub start: f64,
+    pub end: f64,
+    pub step: f64,
+}
+
+impl PivotNumGroup {
+    /// Whether the range parameters are finite, `step > 0.0`, and `end >= start`.
+    pub fn is_valid(&self) -> bool {
+        self.start.is_finite() && self.end.is_finite() && self.step.is_finite() && self.step > 0.0 && self.end >= self.start
+    }
+
+    fn raw_buckets(&self) -> f64 {
+        if !self.is_valid() {
+            return 1.0;
+        }
+        let span = self.end - self.start;
+        if self.end == self.start {
+            return 1.0;
+        }
+        if !span.is_finite() {
+            return MAX_PIVOT_NUM_BUCKETS as f64 + 1.0;
+        }
+        let raw = span / self.step;
+        if !raw.is_finite() {
+            return MAX_PIVOT_NUM_BUCKETS as f64 + 1.0;
+        }
+        let eps = 1e-9 * raw.max(1.0);
+        if (raw - raw.round()).abs() <= eps { raw.round().max(1.0) } else { raw.ceil().max(1.0) }
+    }
+
+    /// Number of in-range buckets, always in `1..=MAX_PIVOT_NUM_BUCKETS`.
+    pub fn bucket_count(&self) -> usize {
+        let needed = self.raw_buckets();
+        if !needed.is_finite() || needed > MAX_PIVOT_NUM_BUCKETS as f64 {
+            MAX_PIVOT_NUM_BUCKETS
+        } else {
+            (needed as usize).clamp(1, MAX_PIVOT_NUM_BUCKETS)
+        }
+    }
+
+    /// Step width actually used (equals `self.step` unless capped at [`MAX_PIVOT_NUM_BUCKETS`]).
+    pub fn effective_step(&self) -> f64 {
+        if !self.is_valid() {
+            return 1.0;
+        }
+        if self.end == self.start {
+            return self.step;
+        }
+        let span = self.end - self.start;
+        let needed = self.raw_buckets();
+        if !span.is_finite() {
+            let s = (self.end / MAX_PIVOT_NUM_BUCKETS as f64) - (self.start / MAX_PIVOT_NUM_BUCKETS as f64);
+            if s.is_finite() && s > 0.0 { s } else { self.step }
+        } else if !needed.is_finite() || needed > MAX_PIVOT_NUM_BUCKETS as f64 {
+            let s = span / MAX_PIVOT_NUM_BUCKETS as f64;
+            if s.is_finite() && s > 0.0 { s } else { self.step }
+        } else {
+            self.step
+        }
+    }
+
+    fn clean(&self, x: f64, eff_step: f64) -> f64 {
+        let scale = self.start.abs().max(self.end.abs()).max(eff_step);
+        if x == 0.0 || (scale > 0.0 && x.abs() <= 1e-12 * scale) { 0.0 } else { x }
+    }
+
+    fn fmt_num(x: f64) -> String {
+        gridcraft_core::number_to_text(if x == 0.0 { 0.0 } else { x })
+    }
+
+    /// Computes bucket boundary `start + k * eff_step` without overflowing to `±inf` on huge ranges.
+    fn edge(&self, k: usize, count: usize, eff_step: f64) -> f64 {
+        if k == 0 {
+            return self.clean(self.start, eff_step);
+        }
+        let direct = (k as f64) * eff_step;
+        let raw = if direct.is_finite() {
+            let sum = self.start + direct;
+            if sum.is_finite() {
+                sum
+            } else {
+                let half = (self.start * 0.5) + (k as f64) * (eff_step * 0.5);
+                let doubled = half * 2.0;
+                if doubled.is_finite() {
+                    doubled
+                } else if k >= count {
+                    self.end
+                } else {
+                    self.end.min(f64::MAX)
+                }
+            }
+        } else {
+            let half = (self.start * 0.5) + (k as f64) * (eff_step * 0.5);
+            let doubled = half * 2.0;
+            if doubled.is_finite() {
+                doubled
+            } else if k >= count {
+                self.end
+            } else {
+                self.end.min(f64::MAX)
+            }
+        };
+        self.clean(raw, eff_step)
+    }
+
+    /// Returns `(sort_ordinal, label)` for a numeric value `n`.
+    pub fn bucket(&self, n: f64) -> (f64, String) {
+        let count = self.bucket_count();
+        if n < self.start {
+            return (-1.0, format!("<{}", Self::fmt_num(self.start)));
+        }
+        if n > self.end {
+            return (count as f64, format!(">{}", Self::fmt_num(self.end)));
+        }
+        let eff_step = self.effective_step();
+        let diff = n - self.start;
+        let ratio = if diff.is_finite() { diff / eff_step } else { (n / eff_step) - (self.start / eff_step) };
+        let raw_k = if ratio.is_finite() { (ratio + 1e-12).floor().max(0.0) } else { 0.0 };
+        let k = if raw_k.is_finite() && raw_k < count as f64 { (raw_k as usize).min(count - 1) } else { count - 1 };
+        let lo = self.edge(k, count, eff_step);
+        let hi = self.edge(k + 1, count, eff_step);
+        (k as f64, format!("{}-{}", Self::fmt_num(lo), Self::fmt_num(hi)))
+    }
+
+    /// Group item labels in Excel order: `["<start", "lo0-hi0", ..., ">end"]`.
+    pub fn group_items(&self) -> Vec<String> {
+        let count = self.bucket_count();
+        let eff_step = self.effective_step();
+        let mut items = Vec::with_capacity(count + 2);
+        items.push(format!("<{}", Self::fmt_num(self.start)));
+        for k in 0..count {
+            let lo = self.edge(k, count, eff_step);
+            let hi = self.edge(k + 1, count, eff_step);
+            items.push(format!("{}-{}", Self::fmt_num(lo), Self::fmt_num(hi)));
+        }
+        items.push(format!(">{}", Self::fmt_num(self.end)));
+        items
+    }
+}
+
 /// A field placed in the Rows or Columns area.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1028,6 +1178,8 @@ pub struct PivotField {
     pub source_col: String,
     pub sort: PivotSort,
     pub date_group: PivotDateGroup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_group: Option<PivotNumGroup>,
     /// Item labels whose detail is hidden (collapsed).
     pub collapsed_items: Vec<String>,
 }
@@ -1154,5 +1306,68 @@ impl Default for PivotTable {
             values_on_rows: false,
             values_position: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod pivot_num_group_tests {
+    use super::*;
+
+    #[test]
+    fn valid_and_invalid_bounds() {
+        assert!(PivotNumGroup { start: 25.0, end: 60.0, step: 35.0 }.is_valid());
+        assert!(PivotNumGroup { start: 10.0, end: 10.0, step: 5.0 }.is_valid());
+        assert!(!PivotNumGroup { start: 60.0, end: 25.0, step: 10.0 }.is_valid());
+        assert!(!PivotNumGroup { start: 0.0, end: 10.0, step: 0.0 }.is_valid());
+        assert!(!PivotNumGroup { start: 0.0, end: 10.0, step: -5.0 }.is_valid());
+        assert!(!PivotNumGroup { start: f64::NAN, end: 10.0, step: 5.0 }.is_valid());
+        assert!(!PivotNumGroup { start: 0.0, end: f64::INFINITY, step: 5.0 }.is_valid());
+    }
+
+    #[test]
+    fn buckets_and_items_for_bai8_and_multi_step() {
+        let ng = PivotNumGroup { start: 25.0, end: 60.0, step: 35.0 };
+        assert_eq!(ng.bucket_count(), 1);
+        assert_eq!(ng.effective_step(), 35.0);
+        assert_eq!(ng.bucket(18.0), (-1.0, "<25".into()));
+        assert_eq!(ng.bucket(24.99), (-1.0, "<25".into()));
+        assert_eq!(ng.bucket(25.0), (0.0, "25-60".into()));
+        assert_eq!(ng.bucket(42.0), (0.0, "25-60".into()));
+        assert_eq!(ng.bucket(60.0), (0.0, "25-60".into()));
+        assert_eq!(ng.bucket(61.0), (1.0, ">60".into()));
+        assert_eq!(ng.group_items(), vec!["<25", "25-60", ">60"]);
+
+        let multi = PivotNumGroup { start: 0.0, end: 100.0, step: 25.0 };
+        assert_eq!(multi.bucket_count(), 4);
+        assert_eq!(multi.bucket(-1.0), (-1.0, "<0".into()));
+        assert_eq!(multi.bucket(0.0), (0.0, "0-25".into()));
+        assert_eq!(multi.bucket(25.0), (1.0, "25-50".into()));
+        assert_eq!(multi.bucket(99.9), (3.0, "75-100".into()));
+        assert_eq!(multi.bucket(100.0), (3.0, "75-100".into()));
+        assert_eq!(multi.bucket(100.1), (4.0, ">100".into()));
+        assert_eq!(multi.group_items(), vec!["<0", "0-25", "25-50", "50-75", "75-100", ">100"]);
+    }
+
+    #[test]
+    fn epsilon_guard_and_cap_on_hostile_step() {
+        let dec = PivotNumGroup { start: 0.0, end: 0.3, step: 0.1 };
+        assert_eq!(dec.bucket_count(), 3);
+        assert_eq!(dec.group_items(), vec!["<0", "0-0.1", "0.1-0.2", "0.2-0.3", ">0.3"]);
+
+        let tiny = PivotNumGroup { start: 0.0, end: 1e9, step: 0.001 };
+        assert_eq!(tiny.bucket_count(), MAX_PIVOT_NUM_BUCKETS);
+        assert!((tiny.effective_step() - 1e5).abs() < 1e-6);
+        assert_eq!(tiny.group_items().len(), MAX_PIVOT_NUM_BUCKETS + 2);
+
+        let huge = PivotNumGroup { start: -1e308, end: 1e308, step: 1.0 };
+        assert_eq!(huge.bucket_count(), MAX_PIVOT_NUM_BUCKETS);
+        assert!(huge.effective_step().is_finite() && huge.effective_step() > 0.0);
+        let (ord, label) = huge.bucket(0.0);
+        assert!(ord.is_finite() && !label.is_empty() && !label.contains("inf") && !label.contains("NaN"));
+        let (_, hi_label) = huge.bucket(1e308);
+        assert!(!hi_label.contains("inf") && !hi_label.contains("NaN"), "{hi_label}");
+        let all_items = huge.group_items();
+        assert_eq!(all_items.len(), MAX_PIVOT_NUM_BUCKETS + 2);
+        assert!(all_items.iter().all(|it| !it.contains("inf") && !it.contains("NaN")));
     }
 }

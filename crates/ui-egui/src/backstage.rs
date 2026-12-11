@@ -650,6 +650,11 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
             ui.end_row();
         }
     });
+    if app.services.updater.is_some() {
+        ui.add_space(22.0);
+        section(ui, lang, "Updates");
+        crate::updater::controls_ui(app, ui);
+    }
 }
 
 fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {

@@ -188,6 +188,7 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
                 ("Doughnut", "doughnut", ""),
                 ("Scatter", "scatter", ""),
                 ("Radar", "radar", ""),
+                ("Histogram", "histogram", ""),
             ] {
                 if ui.button(l).clicked() {
                     app.run_or_alert("chart.set", json!({"chart": id, "type": k, "subtype": s}));
@@ -195,6 +196,36 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     });
+    if chart.kind == gridcraft_engine::model::ChartKind::Histogram {
+        egui::CollapsingHeader::new("Bins").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Bin width:");
+                let field = egui::Id::new(("gridcraft.chart_bin_width", id));
+                let cur = chart.bin_width.map(gridcraft_engine::core::number_to_text).unwrap_or_default();
+                let committed = crate::widgets::committed_text_hint(ui, field, &cur, Some(80.0), Some("Auto"));
+                let auto_resp = ui.button("Auto");
+                if auto_resp.clicked() {
+                    ui.data_mut(|d| d.remove::<String>(field.with("draft")));
+                    app.run_or_alert("chart.set", json!({"chart": id, "binWidth": Json::Null}));
+                } else if !auto_resp.is_pointer_button_down_on()
+                    && let Some(raw) = committed
+                {
+                    let trimmed = raw.trim();
+                    let val = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        Json::Null
+                    } else if let Ok(w) = trimmed.parse::<f64>()
+                        && w.is_finite()
+                        && w > 0.0
+                    {
+                        json!(w)
+                    } else {
+                        json!(trimmed)
+                    };
+                    app.run_or_alert("chart.set", json!({"chart": id, "binWidth": val}));
+                }
+            });
+        });
+    }
     ui.collapsing("Legend", |ui| {
         ui.horizontal(|ui| {
             for (l, v) in [("None", "none"), ("Bottom", "bottom"), ("Top", "top"), ("Left", "left"), ("Right", "right")] {

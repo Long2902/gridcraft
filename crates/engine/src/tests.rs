@@ -2258,6 +2258,39 @@ fn every_chart_kind_survives_xlsx() {
 }
 
 #[test]
+fn histogram_bin_width_in_insert_chart_chart_set_and_xlsx_roundtrip() {
+    let mut s = s();
+    chart_data(&mut s);
+    let res = s.execute("insert.chart", json!({"type": "histogram", "range": "B1:B7", "binWidth": 5})).unwrap();
+    let id = res["chart"].as_u64().unwrap() as u32;
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, Some(5.0));
+
+    // Alias `binSize` and string numeric value.
+    s.execute("chart.set", json!({"chart": id, "binSize": "2.5"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, Some(2.5));
+
+    // Survives XLSX round-trip.
+    reopen(&mut s);
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, Some(2.5));
+
+    // Invalid binWidth rejected.
+    assert!(s.execute("chart.set", json!({"chart": id, "binWidth": 0})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "binWidth": -3.0})).is_err());
+    assert!(s.execute("chart.set", json!({"chart": id, "binWidth": "abc"})).is_err());
+    assert!(s.execute("insert.chart", json!({"type": "histogram", "range": "B1:B7", "binWidth": -1})).is_err());
+
+    // Reset to Auto via null, "", and "auto".
+    s.execute("chart.set", json!({"chart": id, "binWidth": null})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, None);
+    s.execute("chart.set", json!({"chart": id, "binWidth": 10})).unwrap();
+    s.execute("chart.set", json!({"chart": id, "binWidth": "auto"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, None);
+    s.execute("chart.set", json!({"chart": id, "binWidth": 10})).unwrap();
+    s.execute("chart.set", json!({"chart": id, "binWidth": ""})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().charts[0].bin_width, None);
+}
+
+#[test]
 fn scatter_of_two_columns_is_one_series_with_the_first_as_x() {
     let mut s = s();
     s.execute("range.setValues", json!({"range": "A1", "values": [["X", "Y"], [1, 10], [2, 20], [3, 30]]})).unwrap();

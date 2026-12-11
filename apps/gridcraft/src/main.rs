@@ -17,6 +17,8 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod print;
+#[cfg(not(target_arch = "wasm32"))]
+mod updater;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -195,6 +197,8 @@ fn services() -> Services {
         open_url: Some(Box::new(|url: &str| open_with_system(url))),
         printers: Some(print::discover()),
         print_native: Some(print::submit()),
+        #[cfg(not(target_arch = "wasm32"))]
+        updater: Some(updater::service()),
         ..Default::default()
     }
 }
@@ -302,6 +306,10 @@ fn main() -> eframe::Result<()> {
     app.after_engine(); // Show warnings from the sample.
     let control_port = control_port;
     load_prefs(&mut app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if prefs_enabled() && control_port.is_none() && app.ui.auto_check_updates && std::env::var_os(updater::DISABLE_AUTO_UPDATE_ENV).is_none() {
+        app.update_ui.trigger_startup_check();
+    }
     // Files named on the command line (a double-click on Windows and Linux) open as File › Open
     // opens them: a password-protected one asks for its password, and errors are shown, not
     // only logged. Each replaces the untouched blank Book1, as a file opened from Finder does.
