@@ -1096,6 +1096,162 @@ if ($code -eq 0 -or $code -eq 3010) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_exe_name(name: &str) -> Result<&str, String> {
+    if name.trim().is_empty()
+        || name.trim() == "."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid portable executable name: {name:?}"));
+    }
+    Ok(name)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_portable_script() -> &'static str {
+    r#"
+param([int]$AppPid, [string]$ZipPath, [string]$AppDir, [string]$ExeName, [string]$StageDir)
+$ErrorActionPreference = 'Stop'
+try {
+  if ([string]::IsNullOrWhiteSpace($ExeName) -or $ExeName.Trim() -eq '.' -or $ExeName.Contains('/') -or $ExeName.Contains('\') -or $ExeName.Contains(':') -or $ExeName.Contains('..') -or ($ExeName -match '\p{Cc}')) {
+    throw "Invalid executable name: $ExeName"
+  }
+  if ($AppPid -gt 0) {
+    for ($i = 0; $i -lt 120; $i++) {
+      if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 500
+    }
+  }
+  Start-Sleep -Milliseconds 400
+  if (Test-Path -LiteralPath $StageDir) {
+    Remove-Item -LiteralPath $StageDir -Recurse -Force
+  }
+  [System.IO.Directory]::CreateDirectory($StageDir) | Out-Null
+  Expand-Archive -LiteralPath $ZipPath -DestinationPath $StageDir -Force
+
+  $stageFiles = @(Get-ChildItem -LiteralPath $StageDir -Recurse -File)
+  $guiFile = $stageFiles | Where-Object { $_.Name -ieq 'gridcraft.exe' } | Select-Object -First 1
+  if (-not $guiFile) {
+    $guiFile = $stageFiles | Where-Object { $_.Name -ieq $ExeName } | Select-Object -First 1
+  }
+  if (-not $guiFile) {
+    throw "Update archive does not contain gridcraft.exe or $ExeName"
+  }
+  $srcDir = $guiFile.Directory.FullName
+
+  $ops = @()
+  $ops += [PSCustomObject]@{ Src = $guiFile.FullName; Dst = (Join-Path $AppDir $ExeName) }
+
+  $cliFile = Join-Path $srcDir 'gridcraft-cli.exe'
+  if ((Test-Path -LiteralPath $cliFile -PathType Leaf) -and ($cliFile -ine $guiFile.FullName)) {
+    $stem = [IO.Path]::GetFileNameWithoutExtension($ExeName)
+    $cliCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($stem)) {
+      $cliCandidates += @("$stem CLI.exe", "$stem-cli.exe", "${stem}cli.exe")
+    }
+    $cliCandidates += 'gridcraft-cli.exe'
+    $seenCli = @{}
+    $cliMatched = $false
+    foreach ($cand in $cliCandidates) {
+      if ([string]::IsNullOrWhiteSpace($cand) -or ($cand -ieq $ExeName)) { continue }
+      $key = $cand.ToLowerInvariant()
+      if ($seenCli.ContainsKey($key)) { continue }
+      $seenCli[$key] = $true
+      $candDst = Join-Path $AppDir $cand
+      if (Test-Path -LiteralPath $candDst -PathType Leaf) {
+        $ops += [PSCustomObject]@{ Src = $cliFile; Dst = $candDst }
+        $cliMatched = $true
+      }
+    }
+    if (-not $cliMatched -and ($ExeName -ieq 'gridcraft.exe')) {
+      $ops += [PSCustomObject]@{ Src = $cliFile; Dst = (Join-Path $AppDir 'gridcraft-cli.exe') }
+    }
+  }
+
+  foreach ($extra in @(Get-ChildItem -LiteralPath $srcDir -File | Where-Object { $_.Extension -ine '.exe' })) {
+    if ($extra.Name -ieq $ExeName) { continue }
+    $extraDst = Join-Path $AppDir $extra.Name
+    if (($ExeName -ieq 'gridcraft.exe') -or (Test-Path -LiteralPath $extraDst -PathType Leaf)) {
+      $ops += [PSCustomObject]@{ Src = $extra.FullName; Dst = $extraDst }
+    }
+  }
+
+  $backups = @()
+  $created = @()
+  try {
+    foreach ($op in $ops) {
+      if (Test-Path -LiteralPath $op.Dst) {
+        $bak = "$($op.Dst).bak"
+        $moved = $false
+        $lastErr = $null
+        for ($attempt = 1; $attempt -le 10; $attempt++) {
+          try {
+            if (Test-Path -LiteralPath $bak) {
+              Remove-Item -LiteralPath $bak -Force
+            }
+            Move-Item -LiteralPath $op.Dst -Destination $bak -Force
+            $moved = $true
+            break
+          } catch {
+            $lastErr = $_
+            if ($attempt -lt 10) {
+              Start-Sleep -Milliseconds 300
+            }
+          }
+        }
+        if (-not $moved) {
+          throw $lastErr
+        }
+        $backups += ,@($op.Dst, $bak)
+      } else {
+        $created += $op.Dst
+      }
+    }
+
+    foreach ($op in $ops) {
+      Copy-Item -LiteralPath $op.Src -Destination $op.Dst -Force
+    }
+  } catch {
+    foreach ($pair in $backups) {
+      if (Test-Path -LiteralPath $pair[1]) {
+        if (Test-Path -LiteralPath $pair[0]) {
+          Remove-Item -LiteralPath $pair[0] -Force -ErrorAction SilentlyContinue
+        }
+        Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($path in $created) {
+      if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+      }
+    }
+    throw
+  }
+
+  foreach ($pair in $backups) {
+    if (Test-Path -LiteralPath $pair[1]) {
+      Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if (Test-Path -LiteralPath $ZipPath) {
+    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+  }
+  Start-Process -FilePath (Join-Path $AppDir $ExeName)
+} finally {
+  if ($StageDir -and (Test-Path -LiteralPath $StageDir)) {
+    Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+  }
+}
+"#
+}
+
 fn install_windows_portable(zip_path: &Path) -> Result<(), String> {
     if !zip_path.exists() {
         return Err("downloaded portable archive is missing".into());
@@ -1105,50 +1261,11 @@ fn install_windows_portable(zip_path: &Path) -> Result<(), String> {
         let pid = std::process::id();
         let exe = std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
         let app_dir = exe.parent().ok_or("cannot determine application folder")?.to_path_buf();
-        let script_path = update_cache_dir().join("apply-portable-update.ps1");
-        let stage_dir = update_cache_dir().join("portable-stage");
-        let script = r#"
-param([int]$AppPid, [string]$ZipPath, [string]$AppDir, [string]$ExePath, [string]$StageDir)
-$ErrorActionPreference = 'Stop'
-for ($i = 0; $i -lt 120; $i++) {
-  if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 500
-}
-if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
-Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
-$newExe = Get-ChildItem -Path $StageDir -Filter 'gridcraft.exe' -Recurse | Select-Object -First 1
-if (-not $newExe) { throw 'gridcraft.exe not found in update archive' }
-$srcDir = $newExe.Directory.FullName
-$backups = @()
-try {
-  foreach ($bin in @('gridcraft.exe', 'gridcraft-cli.exe')) {
-    $src = Join-Path $srcDir $bin
-    if (-not (Test-Path $src)) { continue }
-    $dst = Join-Path $AppDir $bin
-    $bak = "$dst.bak"
-    if (Test-Path $bak) { Remove-Item -Force $bak }
-    if (Test-Path $dst) {
-      Move-Item -Path $dst -Destination $bak -Force
-      $backups += ,@($dst, $bak)
-    }
-    Copy-Item -Path $src -Destination $dst -Force
-  }
-  foreach ($pair in $backups) {
-    if (Test-Path $pair[1]) { Remove-Item -Force $pair[1] -ErrorAction SilentlyContinue }
-  }
-} catch {
-  foreach ($pair in $backups) {
-    if (Test-Path $pair[1]) {
-      Move-Item -Path $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue
-    }
-  }
-  throw
-} finally {
-  if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue }
-}
-if (Test-Path $ExePath) { Start-Process -FilePath $ExePath }
-"#;
-        write_script(&script_path, script)?;
+        let exe_name = validate_windows_exe_name(exe.file_name().and_then(|n| n.to_str()).unwrap_or("gridcraft.exe"))?;
+        let cache_dir = update_cache_dir();
+        let script_path = cache_dir.join(format!("apply-portable-update-{pid}.ps1"));
+        let stage_dir = cache_dir.join(format!("portable-stage-{pid}"));
+        write_script(&script_path, windows_portable_script())?;
         let mut cmd = Command::new("powershell.exe");
         apply_hidden_window(&mut cmd);
         cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"])
@@ -1157,8 +1274,8 @@ if (Test-Path $ExePath) { Start-Process -FilePath $ExePath }
             .arg(zip_path)
             .arg("-AppDir")
             .arg(&app_dir)
-            .arg("-ExePath")
-            .arg(&exe)
+            .arg("-ExeName")
+            .arg(exe_name)
             .arg("-StageDir")
             .arg(&stage_dir)
             .stdin(Stdio::null())
@@ -1568,5 +1685,66 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *./gridcraft-0.
         assert!(check_latest_from(&format!("{base}/draft"), "0.9.0", true, "linux", "x86_64", InstallKind::LinuxAppImage).unwrap().is_none());
         assert!(check_latest_from(&format!("{base}/same"), "0.9.0", true, "linux", "x86_64", InstallKind::LinuxAppImage).unwrap().is_none());
         let _ = handle.join();
+    }
+
+    #[test]
+    fn windows_portable_script_supports_renamed_exes_literal_paths_and_rollback() {
+        let script = windows_portable_script();
+
+        // Parameters and strict error handling + $ExeName validation.
+        assert!(script.contains("param([int]$AppPid, [string]$ZipPath, [string]$AppDir, [string]$ExeName, [string]$StageDir)"));
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("IsNullOrWhiteSpace($ExeName)"));
+        assert!(script.contains("Start-Sleep -Milliseconds 400"));
+
+        // GUI lookup: canonical gridcraft.exe first, fallback to $ExeName.
+        assert!(script.contains("$_.Name -ieq 'gridcraft.exe'"));
+        assert!(script.contains("$_.Name -ieq $ExeName"));
+        assert!(script.contains("Join-Path $AppDir $ExeName"));
+        assert!(script.contains("Start-Process -FilePath (Join-Path $AppDir $ExeName)"));
+
+        // Renamed CLI candidates + canonical fallback + non-exe companions.
+        assert!(script.contains("\"$stem CLI.exe\""));
+        assert!(script.contains("\"$stem-cli.exe\""));
+        assert!(script.contains("\"${stem}cli.exe\""));
+        assert!(script.contains("'gridcraft-cli.exe'"));
+        assert!(script.contains("$_.Extension -ine '.exe'"));
+
+        // Every file cmdlet must use -LiteralPath (never -Path) so spaces and [] never break PowerShell.
+        assert!(script.contains("Expand-Archive -LiteralPath $ZipPath -DestinationPath $StageDir -Force"));
+        assert!(script.contains("Get-ChildItem -LiteralPath $StageDir -Recurse -File"));
+        assert!(script.contains("Move-Item -LiteralPath $op.Dst -Destination $bak -Force"));
+        assert!(script.contains("Copy-Item -LiteralPath $op.Src -Destination $op.Dst -Force"));
+        assert!(!script.contains(" -Path "), "portable script must use -LiteralPath instead of -Path");
+
+        // Atomic .bak backup with transient-lock retry, rollback on catch, and cleanup on finally.
+        assert!(script.contains("$bak = \"$($op.Dst).bak\""));
+        assert!(script.contains("Start-Sleep -Milliseconds 300"));
+        assert!(script.contains("$backups += ,@($op.Dst, $bak)"));
+        assert!(script.contains("$created += $op.Dst"));
+        assert!(script.contains("Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force"));
+        assert!(script.contains("Remove-Item -LiteralPath $PSCommandPath -Force"));
+
+        // Rust-side executable name validation accepts renamed exes with spaces/brackets and rejects traversal/control chars.
+        assert_eq!(validate_windows_exe_name("gridcraft.exe").unwrap(), "gridcraft.exe");
+        assert_eq!(validate_windows_exe_name("Duy Long Excel.exe").unwrap(), "Duy Long Excel.exe");
+        assert_eq!(validate_windows_exe_name("Duy Long Excel [Portable].exe").unwrap(), "Duy Long Excel [Portable].exe");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            " . ",
+            "..",
+            "../evil.exe",
+            "sub/app.exe",
+            "sub\\app.exe",
+            "C:evil.exe",
+            "app.exe:ads",
+            "bad\n.exe",
+            "bad\0.exe",
+            "bad\u{0085}.exe",
+        ] {
+            assert!(validate_windows_exe_name(bad).is_err(), "must reject {bad:?}");
+        }
     }
 }
